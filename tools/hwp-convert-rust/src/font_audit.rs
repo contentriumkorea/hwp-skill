@@ -41,7 +41,7 @@ fn position_map(bytes: &[u8]) -> Result<(Vec<usize>, usize), String> {
     Ok((map, visible))
 }
 
-fn native_paragraphs(bytes: &[u8]) -> Result<Vec<(usize, Vec<(usize, u32)>)>, String> {
+fn native_paragraphs(bytes: &[u8]) -> Result<Vec<(usize, Vec<(usize, u32)>, bool)>, String> {
     let mut paras: Vec<SourcePara> = Vec::new();
     for (tag, payload) in records(bytes)? {
         match tag {
@@ -69,7 +69,9 @@ fn native_paragraphs(bytes: &[u8]) -> Result<Vec<(usize, Vec<(usize, u32)>)>, St
     }
     let mut out = Vec::new();
     for p in paras {
-        let (map, len) = position_map(p.text.unwrap_or(&[]))?;
+        let text = p.text.unwrap_or(&[]);
+        let begins_with_object = text.get(..2).is_some_and(|b| matches!(u16::from_le_bytes([b[0], b[1]]), 11 | 12));
+        let (map, len) = position_map(text)?;
         let bytes = p.runs.ok_or("Missing HWP font runs")?;
         if bytes.len() % 8 != 0 || bytes.is_empty() {
             return Err("Invalid HWP font runs".into());
@@ -85,7 +87,7 @@ fn native_paragraphs(bytes: &[u8]) -> Result<Vec<(usize, Vec<(usize, u32)>)>, St
             previous = start;
             runs.push((map[start], style));
         }
-        out.push((len, runs));
+        out.push((len, runs, begins_with_object));
     }
     Ok(out)
 }
@@ -221,7 +223,7 @@ impl Styles {
         if left.len() != right.len() {
             return Err("HWP and HWPX font paragraph count differs".into());
         }
-        for (paragraph, ((len, a), b)) in left.iter().zip(&right).enumerate() {
+        for (paragraph, ((len, a, begins_with_object), b)) in left.iter().zip(&right).enumerate() {
             if *len != b.len || a.is_empty() || b.runs.is_empty() || a[0].0 != 0 || b.runs[0].0 != 0
             {
                 return Err("Invalid paragraph font runs".into());
@@ -234,6 +236,18 @@ impl Styles {
                 .collect();
             if points.is_empty() && *len == 0 {
                 points.push(0);
+            }
+            // For an object-first empty paragraph, keep the object run's font
+            // as well as the separate terminal mark. A missing second run may
+            // be folded only if both source fonts are semantically identical.
+            if *len == 0 && *begins_with_object && a.len() > 1 {
+                let first = self.source.get(a[0].1 as usize).ok_or("Missing HWP font style")?;
+                let last = self.source.get(a[a.len()-1].1 as usize).ok_or("Missing HWP font style")?;
+                if first != last {
+                    if b.runs.len() < 2 { return Err("HWPX object and paragraph mark fonts are not independently represented".into()); }
+                    let actual = self.target.get(&b.runs[0].1).ok_or("Missing HWPX font style")?;
+                    if first != actual { return Err("HWP and HWPX object run font properties differ".into()); }
+                }
             }
             points.sort_unstable();
             points.dedup();
@@ -339,7 +353,7 @@ mod tests {
             body.extend_from_slice(payload);
         };
         record(0x42, &[0; 22]);
-        let mut text = vec![2, 0];
+        let mut text = vec![11, 0];
         text.extend_from_slice(&[0; 14]);
         text.extend_from_slice(&[13, 0]);
         record(0x43, &text);
@@ -353,5 +367,9 @@ mod tests {
         // The first control run matches, but the paragraph mark does not.
         let bad = br#"<s><p><run charPrIDRef="10"><tbl/></run><run charPrIDRef="10"><t/></run></p></s>"#;
         assert!(styles.compare_section(&body, bad).unwrap_err().contains("empty=true"));
+        let bad_object = br#"<s><p><run charPrIDRef="20"><tbl/></run><run charPrIDRef="20"><t/></run></p></s>"#;
+        assert!(styles.compare_section(&body, bad_object).unwrap_err().contains("object run"));
+        let missing_object_font = br#"<s><p><run charPrIDRef="20"><tbl/></run></p></s>"#;
+        assert!(styles.compare_section(&body, missing_object_font).unwrap_err().contains("independently represented"));
     }
 }

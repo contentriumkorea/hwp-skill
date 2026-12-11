@@ -318,6 +318,15 @@ function Assert-HwpInputStyles {
         if($left.Count -eq 0 -or $right.Count -eq 0 -or $left[0].textStart -ne 0 -or $right[0].start -ne 0){throw 'Missing initial font run during conversion verification.'}
         if($a.text.Length -eq 0){
             # Hidden control runs can precede the run for the paragraph mark.
+            # If an object begins the paragraph and has a different font, its
+            # own run must remain distinct and independently match as well.
+            if((([uint32]$a.controlMask -band 0x1800) -ne 0) -and (([uint32]$a.controlMask -band 4) -eq 0) -and $left.Count -gt 1){
+                $firstFont=$nativeChars[[long]$left[0].charShapeId];$lastFont=$nativeChars[[long]$left[-1].charShapeId]
+                if(-not (Test-HwpConversionTextEqual $firstFont $lastFont)){
+                    if($right.Count -lt 2){throw 'Converted object and paragraph mark fonts are not independently represented.'}
+                    if(-not (Test-HwpConversionTextEqual $firstFont $xmlChars[[long]$right[0].charShapeId])){throw 'Converted object run font properties differ.'}
+                }
+            }
             if(-not (Test-HwpConversionTextEqual $nativeChars[[long]$left[-1].charShapeId] $xmlChars[[long]$right[-1].charShapeId])){throw 'Converted empty paragraph font properties differ.'}
             continue
         }

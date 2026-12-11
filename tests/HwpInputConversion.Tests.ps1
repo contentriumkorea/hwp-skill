@@ -188,6 +188,21 @@ Describe 'Independent HWP input style verification' {
         $target.charShapeRuns[-1].charShapeId=9000
         {Assert-HwpInputConversionContent $s $a} | Should Throw 'font'
     }
+    It 'also checks the object font when the paragraph mark has another font' {
+        $source=@($s.Paragraphs|Where-Object {$_.text.Length -eq 0})[0]
+        $target=$a.Paragraphs[$source.index]
+        $nativeShape=$s.Resources.charShapes[0].PSObject.Copy();$nativeShape.id=9000;$nativeShape.fontSizeRaw=999
+        $targetShape=$a.Resources.charShapes[0].PSObject.Copy();$targetShape.id=9000;$targetShape.fontSizeRaw=999
+        $s.Resources.charShapes+=@($nativeShape);$a.Resources.charShapes+=@($targetShape)
+        $source.controlMask=0x800
+        $source.charShapeRuns=@([pscustomobject]@{textStart=0;charShapeId=9000})+@($source.charShapeRuns)
+        $target.charShapeRuns=@([pscustomobject]@{start=0;charShapeId=0})+@($target.charShapeRuns)
+        {Assert-HwpInputConversionContent $s $a} | Should Throw 'object run font'
+        $target.charShapeRuns[0].charShapeId=9000
+        Assert-HwpInputConversionContent $s $a | Should Be $true
+        $target.charShapeRuns=@($target.charShapeRuns[-1])
+        {Assert-HwpInputConversionContent $s $a} | Should Throw 'independently represented'
+    }
     It 'accepts the unchanged independently comparable style projection' {
         Assert-HwpInputConversionContent $s $a | Should Be $true
     }

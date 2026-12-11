@@ -6,7 +6,7 @@
     {
       "platform": "windows-x64",
       "file": "windows-x64/contentrium-hwp-convert.exe",
-      "sha256": "177d98dd796fff36b717550cf3eda22738625b0a5e914bf411945d6f8fe47447"
+      "sha256": "0a9d337e8b189b60daa7fdc60ecb40ee8f9569a1b0745f5f04d69381bc7a9d12"
     },
     {
       "platform": "macos-arm64",
