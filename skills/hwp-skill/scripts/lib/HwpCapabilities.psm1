@@ -89,7 +89,10 @@ function Get-HwpCapabilitySnapshot {
             command = 'convert-hwpx'
             engine = 'HwpForge 0.16.11'
             bundled = (Test-Path -LiteralPath (Join-Path $PSScriptRoot '../../vendor/hwpforge/manifest.json') -PathType Leaf)
+            # Kept for clients of schema 1.0; this applies to the Python fallback.
             requiresCPython = '3.9+'
+            requiresCPythonForFallback = '3.9+'
+            nativePlatforms = @('windows-x64','macos-x64','macos-arm64')
             runtimeCheckedOnConversion = $true
             requiresHancom = $false
             reference = 'references/hwp-input-conversion.md'

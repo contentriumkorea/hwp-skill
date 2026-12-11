@@ -45,6 +45,7 @@ jobs:
           if ($result.FailedCount -ne 0 -or $result.PassedCount -lt 10) { throw 'Native Windows integration tests failed or did not run' }
           $hyphen = Invoke-Pester ./tests/HwpHyphenAudit.Tests.ps1 -PassThru
           if ($hyphen.FailedCount -ne 0 -or $hyphen.PassedCount -ne 2) { throw 'Native Windows hyphen audit tests failed or did not run' }
+          exit 0
       - name: Save tested native worker for packaging
         uses: actions/upload-artifact@v4
         with:
@@ -66,6 +67,18 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+      - name: Test the packaged Mac worker
+        run: |
+          New-Item -ItemType Directory -Force ./tmp | Out-Null
+          $env:TEMP = (Join-Path $PWD 'tmp')
+          $env:TMP = $env:TEMP
+          $env:TMPDIR = $env:TEMP
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 4.10.1 -Force -Scope CurrentUser -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 4.10.1 -Force
+          $packaged = Invoke-Pester ./tests/HwpRustWorker.Tests.ps1 -PassThru
+          if ($packaged.FailedCount -ne 0 -or $packaged.PassedCount -lt 10) { throw 'Packaged macOS worker failed or did not run' }
+          exit 0
       - name: Test native build paths without a real compiler
         run: |
           New-Item -ItemType Directory -Force ./tmp | Out-Null
@@ -85,17 +98,18 @@ jobs:
           $platform = if ($arch -ceq 'Arm64') { 'macos-arm64' } elseif ($arch -ceq 'X64') { 'macos-x64' } else { throw 'Unsupported macOS architecture' }
           $vendor = 'skills/hwp-skill/vendor/native-hwp-convert'
           $dir = Join-Path $vendor $platform
-          New-Item -ItemType Directory -Path $dir | Out-Null
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
           $binary = Join-Path $dir 'contentrium-hwp-convert'
-          Copy-Item -LiteralPath 'tmp/mac-native-ci/contentrium-hwp-convert' -Destination $binary
+          Copy-Item -LiteralPath 'tmp/mac-native-ci/contentrium-hwp-convert' -Destination $binary -Force
           # ZIP files created on Windows may discard the executable mode.
           chmod a-x $binary
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $manifestPath = Join-Path $vendor 'manifest.json'
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-          if (@($manifest.artifacts | Where-Object platform -CEQ $platform).Count -ne 0) { throw 'Unexpected existing macOS manifest entry' }
+          $entries = @($manifest.artifacts | Where-Object platform -CEQ $platform)
+          if ($entries.Count -ne 1 -or $entries[0].file -cne "$platform/contentrium-hwp-convert") { throw 'Unexpected macOS manifest entry' }
           $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-          $manifest.artifacts = @($manifest.artifacts) + @([pscustomobject]@{platform=$platform;file="$platform/contentrium-hwp-convert";sha256=$hash})
+          $entries[0].sha256 = $hash
           $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
           "$hash  contentrium-hwp-convert" | Set-Content -LiteralPath 'tmp/mac-native-ci/SHA256.txt' -Encoding ASCII
       - name: Test the native Rust worker on this Mac architecture

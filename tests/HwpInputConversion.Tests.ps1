@@ -35,8 +35,12 @@ Describe 'Bundled offline HWP input conversion' {
     }
     It 'preserves a filled field with the native worker or blocks an unaudited fallback' {
         $r=Invoke-HwpToHwpx -LiteralPath $source -OutputPath $output
-        $native=Join-Path $PSScriptRoot '../skills/hwp-skill/vendor/native-hwp-convert/windows-x64/contentrium-hwp-convert.exe'
-        if([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and [Environment]::Is64BitOperatingSystem -and (Test-Path -LiteralPath $native)){
+        $arch=[string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+        $nativePlatform=if([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and $arch -ceq 'X64'){'windows-x64/contentrium-hwp-convert.exe'}
+            elseif([Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.InteropServices.OSPlatform]::OSX) -and $arch -ceq 'Arm64'){'macos-arm64/contentrium-hwp-convert'}
+            elseif([Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.InteropServices.OSPlatform]::OSX) -and $arch -ceq 'X64'){'macos-x64/contentrium-hwp-convert'}else{''}
+        $native=if($nativePlatform){Join-Path $PSScriptRoot ('../skills/hwp-skill/vendor/native-hwp-convert/'+$nativePlatform)}else{''}
+        if($native -and (Test-Path -LiteralPath $native)){
             $r.Status | Should Be PASS_WITH_WARNINGS
             Test-Path -LiteralPath $output | Should Be $true
             Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpClickHereAudit.psm1') -Force
@@ -179,6 +183,33 @@ Describe 'Independent HWP input style verification' {
     It 'rejects a changed table cell margin inheritance flag' {
         $a.Tables[0].cells[0].hasMargin = -not $s.Tables[0].cells[0].hasMargin
         {Assert-HwpInputConversionContent $s $a} | Should Throw 'hasMargin'
+    }
+    It 'restores Python cell margin inheritance from the native source' {
+        $copy=Join-Path $TestDrive 'repaired-cell-margin.hwpx'
+        Copy-Item -LiteralPath $script:styleCandidate -Destination $copy
+        $native=(Get-HwpPortableInspection -LiteralPath (Join-Path $PSScriptRoot 'fixtures/source/native-fixture.hwp')).Data
+        $before=Get-HwpInspection -LiteralPath $copy
+        $changed=& (Get-Module HwpInputConvert) {param($p,$s,$a) Repair-HwpPythonCellMarginInheritance $p $s $a} $copy $native $before
+        $changed | Should Be $true
+        $after=Get-HwpInspection -LiteralPath $copy
+        for($i=0;$i -lt $native.Tables.Count;$i++){
+            foreach($cell in $native.Tables[$i].cells){
+                $found=@($after.Tables[$i].cells|Where-Object {$_.rowAddress -eq $cell.rowAddress -and $_.columnAddress -eq $cell.columnAddress})
+                $found.Count | Should Be 1
+                $found[0].hasMargin | Should Be $cell.hasMargin
+                $found[0].text | Should BeExactly $cell.text
+            }
+        }
+    }
+    It 'refuses to repair margin inheritance when cell content differs' {
+        $copy=Join-Path $TestDrive 'unsafe-cell-margin.hwpx'
+        Copy-Item -LiteralPath $script:styleCandidate -Destination $copy
+        $native=(Get-HwpPortableInspection -LiteralPath (Join-Path $PSScriptRoot 'fixtures/source/native-fixture.hwp')).Data
+        $candidate=Get-HwpInspection -LiteralPath $copy
+        $candidate.Tables[0].cells[0].text='different content'
+        $before=(Get-FileHash -LiteralPath $copy).Hash
+        {& (Get-Module HwpInputConvert) {param($p,$s,$a) Repair-HwpPythonCellMarginInheritance $p $s $a} $copy $native $candidate} | Should Throw 'text'
+        (Get-FileHash -LiteralPath $copy).Hash | Should Be $before
     }
     It 'compares paragraph Unicode code units rather than culture-equivalent text' {
         $s.Paragraphs[0].text='A'+[char]0xAD+'B';$a.Paragraphs[0].text='AB'

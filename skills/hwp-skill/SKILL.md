@@ -7,7 +7,8 @@ description: Use when AI 도구가 HWP, HWT, HWPX 또는 "한글 문서 파일"�
 
 Linux·macOS의 새 이미지 삽입에는 Python 3 + Pillow가 필요하다. 누락 시 설치 방법을
 안내하고 중단하며, 이미지를 빼거나 GUI로 우회하지 않는다. HWP 읽기와 이미지 없는
-HWPX 작성에는 Python이 필요 없다. 다만 아래 자동 HWP→HWPX 입력 변환에는 CPython이 필요하다.
+HWPX 작성에는 Python이 필요 없다. 입력 변환은 Windows x64와 macOS Intel/Apple Silicon에서
+동봉 Rust 엔진을 사용하며, Linux의 Python 경로와 저장 배치 PDF 출력에는 CPython이 필요하다.
 Unix 파일 잠금은 advisory이므로 작업 중 다른
 프로그램에서 원본을 수정하지 않는다. 편집 완료 전 원본 해시가 달라지면 결과 승격을 차단한다.
 
@@ -44,9 +45,9 @@ HWP/HWT가 입력되면 [내장 입력 변환](references/hwp-input-conversion.m
   누락·미지원 경고가 있는 PDF는 완성 납품하지 않는다. 별도 PDF 스킬을 요구하지 않는다.
 - Windows PowerShell 5.1 및 Windows·macOS·Linux의 PowerShell 7.2 이상에서
   HWP 5.x 읽기와 HWPX 직접 처리를 제공한다. 한컴 네이티브 예외는 Windows 전용이다.
-- 내장 HWP→HWPX 변환은 Windows x64에서 동봉 Rust 실행 파일을 사용한다. macOS·Linux는
-  64비트 CPython 3.9 이상과 동봉된 wheel을 사용한다. pip 설치·네트워크·한컴·보안 모듈은
-  필요하지 않다. Mac 네이티브 Rust 실행 파일은 현재 기본 포함되지 않는다.
+- 내장 HWP→HWPX 변환은 Windows x64와 macOS Intel/Apple Silicon에서 동봉 Rust 실행 파일을
+  사용한다. Linux는 64비트 CPython 3.9 이상과 동봉된 wheel을 사용한다. pip 설치·네트워크·
+  한컴·보안 모듈은 필요하지 않다. Mac 실행 검사는 macOS 15에서 수행했다.
 - Agent Skills 표준을 지원하는 AI 도구에서 사용할 수 있다. 제품별 선택 메타데이터에
   의존하지 않고 `name`과 `description`의 공통 규격으로 자동 발견한다.
 - 설치된 한컴오피스 2024의 API나 변환 가능성을 질문받으면

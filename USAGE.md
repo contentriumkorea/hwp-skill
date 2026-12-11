@@ -87,7 +87,7 @@ Contentrium은 영상·디자인·웹·AI 기술을 연결해 공공 콘텐츠�
    변환 엔진이 필요하며, 사용할 수 없으면 HWPX를 가짜 HWP로 이름만 바꾸지 않고
    안전하게 중단합니다.
 6. HWP/HWT 입력은 내장 `convert-hwpx`로 별도 HWPX 작업본을 준비하고 새 주소를 검사해
-   수정합니다. CPython 3.9+가 필요하며 [입력 변환 제한](skills/hwp-skill/references/hwp-input-conversion.md)을 적용합니다.
+   수정합니다. Windows x64와 macOS Intel/Apple Silicon은 동봉 Rust 엔진을, Linux는 CPython 3.9+를 사용하며 [입력 변환 제한](skills/hwp-skill/references/hwp-input-conversion.md)을 적용합니다.
 7. 준비되지 않은 기능을 만나도 GUI로 자동 전환하지 않습니다.
 
 ## 현재 지원 상태
@@ -120,7 +120,7 @@ HWPX에 직접 기록합니다. 기존 V1 계획과 HWP 5.x 읽기는 유지합�
 | `silent` HWPX 읽기·검사 | 지원 | ZIP/XML 직접 엔진 기반 |
 | `silent` 새 문서 HWPX 작성 | 지원 | 문단·표·필드·이미지·글꼴·문단/표 서식·용지 설정 직접 패키징 |
 | `silent` 새 문서 HWP 작성 | 기본 배포에서 차단 | 별도 격리 변환기 필요, 정상 HWPX 작업본 보존 |
-| HWP/HWT 기존 양식 편집 | 검증된 HWPX 변환 후 지원 | CPython 3.9+ 내장 입력 변환, 복잡 개체/손실은 차단 |
+| HWP/HWT 기존 양식 편집 | 검증된 HWPX 변환 후 지원 | Windows·Mac은 Rust 엔진, Linux는 CPython 3.9+; 복잡 개체/손실은 차단 |
 | 이미지 삽입 | 지원 | HWPX BinData 직접 삽입, 보안모듈 불필요 |
 | `interactive` 네이티브 실행 | 예외 | 사용자가 창 표시를 명시한 경우만 |
 | 근사 HTML/PDF 미리보기 | 지원/조건부 | HTML은 여러 OS, PDF는 Windows headless Chromium; 한컴 조판과 구분 |
@@ -375,8 +375,9 @@ HWP/HWT는 보호되지 않은 HWP 5.x 본문과 글꼴·글자 모양·문단 �
 ### 6. HWP/HWT 기존 양식 편집
 
 AI가 `convert-hwpx`로 별도 작업본을 만들고 `inspect`의 새 주소로 `edit-hwpx`를 실행합니다.
-원본 HWP/HWT는 직접 수정하지 않습니다. 내장 변환 엔진은 오프라인이며 CPython 3.9+가
-필요합니다. 보존 검증을 통과하지 못하면 이미지를 빼거나 일반 텍스트로 재작성하지 않고
+원본 HWP/HWT는 직접 수정하지 않습니다. 내장 변환 엔진은 오프라인이며 Windows x64와
+macOS Intel/Apple Silicon은 Rust 엔진을 사용합니다. Linux에는 CPython 3.9+가 필요합니다.
+보존 검증을 통과하지 못하면 이미지를 빼거나 일반 텍스트로 재작성하지 않고
 원본을 보존합니다. [입력 변환 안내](skills/hwp-skill/references/hwp-input-conversion.md)를 따릅니다.
 
 ### 7. 명시적 interactive 예외

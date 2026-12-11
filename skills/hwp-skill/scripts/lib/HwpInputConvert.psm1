@@ -79,6 +79,69 @@ function Assert-HwpConvertedTableBounds {
     } $Path
 }
 
+# HwpForge's Python wheel materializes inherited padding as explicit padding.
+# Restore only the source inheritance bit, after independently matching each
+# table/cell and its effective padding. The normal full audit runs afterwards.
+function Repair-HwpPythonCellMarginInheritance {
+    param([string]$Path,$Source,$Actual)
+    $sourceTables=@($Source.Tables);$actualTables=@($Actual.Tables)
+    if($sourceTables.Count -ne $actualTables.Count){throw 'Converted table count differs.'}
+    if($sourceTables.Count -eq 0){return $false}
+    $changes=[Collections.Generic.List[object]]::new()
+    $ordinals=@{}
+    for($i=0;$i -lt $sourceTables.Count;$i++){
+        $src=$sourceTables[$i];$dst=$actualTables[$i];$part=[string]$dst.section
+        if(-not $ordinals.ContainsKey($part)){$ordinals[$part]=0}
+        $ordinal=$ordinals[$part];$ordinals[$part]++
+        if($src.rowCount -ne $dst.rowCount -or $src.columnCount -ne $dst.columnCount -or @($src.cells).Count -ne @($dst.cells).Count){throw 'Converted table dimensions differ.'}
+        foreach($cell in $src.cells){
+            $matches=@($dst.cells|Where-Object {$_.rowAddress -eq $cell.rowAddress -and $_.columnAddress -eq $cell.columnAddress})
+            if($matches.Count -ne 1){throw 'Converted table cell address is missing or ambiguous.'}
+            $found=$matches[0]
+            foreach($name in @('rowSpan','columnSpan','width','height')){if($cell.$name -ne $found.$name){throw "Converted table cell $name differs."}}
+            if(-not (Test-HwpConversionTextEqual $cell.text $found.text)){throw 'Converted table cell text differs.'}
+            foreach($side in @('left','right','top','bottom')){
+                $expected=if($cell.hasMargin){$cell.margins.$side}else{$src.innerMargins.$side}
+                if($expected -ne $found.margins.$side){throw 'Converted effective table cell margin differs.'}
+            }
+            if([bool]$cell.hasMargin -ne [bool]$found.hasMargin){
+                $changes.Add([pscustomobject]@{Part=$part;Table=$ordinal;Row=[int]$cell.rowAddress;Column=[int]$cell.columnAddress;Value=[int][bool]$cell.hasMargin})
+            }
+        }
+    }
+    if($changes.Count -eq 0){return $false}
+    $zip=[IO.Compression.ZipFile]::Open($Path,[IO.Compression.ZipArchiveMode]::Update)
+    try{
+        foreach($group in @($changes|Group-Object Part)){
+            $entry=$zip.GetEntry($group.Name)
+            if($null -eq $entry -or $entry.Length -gt 100MB){throw 'Converted section cannot be safely repaired.'}
+            $settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit;$settings.XmlResolver=$null;$settings.MaxCharactersInDocument=100MB
+            $input=$entry.Open();$reader=[Xml.XmlReader]::Create($input,$settings)
+            try{$doc=[Xml.XmlDocument]::new();$doc.PreserveWhitespace=$true;$doc.XmlResolver=$null;$doc.Load($reader)}finally{$reader.Dispose();$input.Dispose()}
+            $tables=@($doc.SelectNodes("//*[local-name()='tbl']"))
+            foreach($change in $group.Group){
+                if($change.Table -ge $tables.Count){throw 'Converted table node is missing.'}
+                $nodes=@($tables[$change.Table].SelectNodes("./*[local-name()='tr']/*[local-name()='tc']")|Where-Object {
+                    $a=$_.SelectSingleNode("./*[local-name()='cellAddr']")
+                    $null -ne $a -and $a.GetAttribute('rowAddr') -ceq [string]$change.Row -and $a.GetAttribute('colAddr') -ceq [string]$change.Column
+                })
+                if($nodes.Count -ne 1){throw 'Converted table cell node is missing or ambiguous.'}
+                $nodes[0].SetAttribute('hasMargin',[string]$change.Value)
+            }
+            $memory=[IO.MemoryStream]::new()
+            try{
+                $writerSettings=[Xml.XmlWriterSettings]::new();$writerSettings.Encoding=[Text.UTF8Encoding]::new($false);$writerSettings.CloseOutput=$false
+                $writer=[Xml.XmlWriter]::Create($memory,$writerSettings)
+                try{$doc.Save($writer)}finally{$writer.Dispose()}
+                $bytes=$memory.ToArray()
+            }finally{$memory.Dispose()}
+            $name=$entry.FullName;$entry.Delete();$replacement=$zip.CreateEntry($name,[IO.Compression.CompressionLevel]::Optimal)
+            $output=$replacement.Open();try{$output.Write($bytes,0,$bytes.Length)}finally{$output.Dispose()}
+        }
+    }finally{$zip.Dispose()}
+    return $true
+}
+
 function Assert-HwpInputConversionContent {
     param($Source,$Actual,[switch]$AuditedImages)
     if($Actual.Status -notin @('PASS','PASS_WITH_WARNINGS') -or $Actual.DetectedKind -cne 'HWPX-ZIP'){
@@ -442,6 +505,9 @@ function Invoke-HwpToHwpx {
         $worker=Invoke-HwpInputWorker -InputPath $snapshot -OutputPath $candidate -Workspace $workspace
         $actual=Get-HwpInspection -LiteralPath $candidate
         if($actual.Sha256 -cne $worker.outputSha256){throw 'Converted candidate differs from worker output.'}
+        if($worker.engine -ceq 'HwpForge' -and (Repair-HwpPythonCellMarginInheritance -Path $candidate -Source $source.Data -Actual $actual)){
+            $actual=Get-HwpInspection -LiteralPath $candidate
+        }
         if($worker.engine -ceq 'HwpForge Rust' -and $null -ne $worker.PSObject.Properties['nativeHyphenMappingUnverified'] -and $worker.nativeHyphenMappingUnverified -eq $true){
             Import-Module (Join-Path $PSScriptRoot 'HwpHyphenAudit.psm1') -ErrorAction Stop
             $null=Assert-HwpHyphenConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
