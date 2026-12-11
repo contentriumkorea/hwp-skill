@@ -300,6 +300,46 @@ Describe 'Independent HWP input style verification' {
         }finally{$zip.Dispose()}
         {& (Get-Module HwpInputConvert) {param($p) Assert-HwpConvertedTableBounds $p} $copy} | Should Throw 'writing area'
     }
+    It 'warns only for at most eight units of imported outside whitespace, not the drawn table' {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        foreach($case in @(
+            @{name='eight';overflow=8;drawnOverflow=$false;accepted=$true},
+            @{name='right-eight';overflow=8;drawnOverflow=$false;alignment='RIGHT';accepted=$true},
+            @{name='nine';overflow=9;drawnOverflow=$false;accepted=$false},
+            @{name='drawn';overflow=1;drawnOverflow=$true;accepted=$false},
+            @{name='near-margin';overflow=8;drawnOverflow=$false;nearMargin=$true;accepted=$false},
+            @{name='right-near-margin';overflow=8;drawnOverflow=$false;nearMargin=$true;alignment='RIGHT';accepted=$false},
+            @{name='inline';overflow=8;drawnOverflow=$false;inline=$true;accepted=$false},
+            @{name='center';overflow=8;drawnOverflow=$false;alignment='CENTER';accepted=$false}
+        )){
+            $copy=Join-Path $TestDrive ('margin-'+$case.name+'.hwpx')
+            Copy-Item -LiteralPath $script:styleCandidate -Destination $copy
+            $zip=[IO.Compression.ZipFile]::Open($copy,[IO.Compression.ZipArchiveMode]::Update)
+            try{
+                $entry=$zip.GetEntry('Contents/section0.xml');$reader=[IO.StreamReader]::new($entry.Open())
+                try{[xml]$xml=$reader.ReadToEnd()}finally{$reader.Dispose()}
+                $page=$xml.SelectSingleNode('//*[local-name()="pagePr"]');$m=$page.SelectSingleNode('*[local-name()="margin"]')
+                $dimension=if($page.GetAttribute('landscape') -ceq 'NARROWLY'){'height'}else{'width'}
+                [long]$body=[long]$page.GetAttribute($dimension)-[long]$m.GetAttribute('left')-[long]$m.GetAttribute('right')
+                if($page.GetAttribute('gutterType') -cin @('LEFT_ONLY','LEFT_RIGHT')){$body-=[long]$m.GetAttribute('gutter')}
+                $table=$xml.SelectSingleNode('//*[local-name()="tbl"]');$size=$table.SelectSingleNode('*[local-name()="sz"]');$pos=$table.SelectSingleNode('*[local-name()="pos"]');$outside=$table.SelectSingleNode('*[local-name()="outMargin"]')
+                $alignment=if($case.ContainsKey('alignment')){$case.alignment}else{'LEFT'}
+                $pos.SetAttribute('treatAsChar',$(if($case.ContainsKey('inline')){'1'}else{'0'}));$pos.SetAttribute('horzRelTo','COLUMN');$pos.SetAttribute('horzAlign',$alignment);$pos.SetAttribute('horzOffset','0')
+                $outside.SetAttribute('left',$(if($case.ContainsKey('nearMargin')){if($alignment -eq 'RIGHT'){'5'}else{'15'}}else{'10'}));$outside.SetAttribute('right',$(if($case.ContainsKey('nearMargin')){if($alignment -eq 'RIGHT'){'15'}else{'5'}}else{'10'}))
+                $width=if($case.drawnOverflow){$body+1}else{$body-20+$case.overflow}
+                $size.SetAttribute('width',[string]$width)
+                $entry.Delete();$entry=$zip.CreateEntry('Contents/section0.xml');$writer=[IO.StreamWriter]::new($entry.Open(),[Text.UTF8Encoding]::new($false))
+                try{$writer.Write($xml.OuterXml)}finally{$writer.Dispose()}
+            }finally{$zip.Dispose()}
+            if($case.accepted){
+                (& (Get-Module HwpInputConvert) {param($p) Assert-HwpConvertedTableBounds $p} $copy) | Should Be 1
+                $scoped=Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpHwpxScopedEdit.psm1') -PassThru
+                {& $scoped {param($p) $stream=[IO.File]::OpenRead($p);try{$pkg=Read-ScopedPackage $stream;$ns=New-ScopedNamespaces $pkg.Xml['Contents/section0.xml'];Assert-ScopedTableBounds ($pkg.Xml['Contents/section0.xml'].SelectSingleNode('//hp:tbl',$ns)) $pkg}finally{$stream.Dispose()}} $copy} | Should Throw 'writing area'
+            }else{
+                {& (Get-Module HwpInputConvert) {param($p) Assert-HwpConvertedTableBounds $p} $copy} | Should Throw 'writing area'
+            }
+        }
+    }
 }
 
 Describe 'HWP raw run offsets for conversion' {

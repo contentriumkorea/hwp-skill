@@ -363,7 +363,7 @@ function Get-ScopedTableMinimumHeight {
 }
 
 function Assert-ScopedTableBounds {
-    param([Xml.XmlElement]$Table,$Package)
+    param([Xml.XmlElement]$Table,$Package,[switch]$AllowTinyOuterMarginOverflow,[ref]$OverflowObserved)
     $xml=$Table.OwnerDocument;$ns=New-ScopedNamespaces $xml
     $pageNodes=$xml.SelectNodes('/hs:sec/hp:p/hp:run/hp:secPr/hp:pagePr',$ns)
     if($pageNodes.Count -ne 1){throw 'Table bounds require one direct section page definition.'}
@@ -460,7 +460,19 @@ function Assert-ScopedTableBounds {
         $offset=[Math]::Abs($signedOffset)
     }
     if($pos.GetAttribute('horzAlign') -ceq 'CENTER'){$offset*=2}
-    if($width -le 0 -or $occupied+$offset -gt $width){throw 'Table width including outside margins and offset exceeds its writing area.'}
+    if($width -le 0){throw 'Table width including outside margins and offset exceeds its writing area.'}
+    if($occupied+$offset -gt $width){
+        # Imported originals can exceed the body by a few HWP units solely in
+        # outside whitespace. Never extend this exception to the drawn table,
+        # and never use it when authoring or changing a table.
+        $align=$pos.GetAttribute('horzAlign')
+        if($inline -cin @('1','true') -or $align -cnotin @('LEFT','RIGHT')){throw 'Table width including outside margins and offset exceeds its writing area.'}
+        $nearMargin=Get-ScopedXmlInteger $outside $(if($align -ceq 'LEFT'){'left'}else{'right'})
+        $drawn=(Get-ScopedXmlInteger $size 'width' 1)+$offset+$nearMargin
+        $overflow=$occupied+$offset-$width
+        if(-not $AllowTinyOuterMarginOverflow -or $drawn -gt $width -or $overflow -gt 8){throw 'Table width including outside margins and offset exceeds its writing area.'}
+        if($null -ne $OverflowObserved){$OverflowObserved.Value=$true}
+    }
     $mode=$Table.GetAttribute('pageBreak')
     $lists=@($Table.SelectNodes('hp:tr/hp:tc/hp:subList',$ns))
     $allVertical=$lists.Count -gt 0 -and @($lists|Where-Object {$_.GetAttribute('textDirection') -cnotin @('VERTICAL','VERTICALALL')}).Count -eq 0

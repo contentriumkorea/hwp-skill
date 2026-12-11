@@ -71,10 +71,16 @@ function Assert-HwpConvertedTableBounds {
         $stream=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
         try{
             $package=Read-ScopedPackage $stream
+            $smallMarginOverflows=0
             foreach($part in $package.Sections){
                 $ns=New-ScopedNamespaces $package.Xml[$part]
-                foreach($table in $package.Xml[$part].SelectNodes('//hp:tbl',$ns)){Assert-ScopedTableBounds $table $package}
+                foreach($table in $package.Xml[$part].SelectNodes('//hp:tbl',$ns)){
+                    $overflow=$false
+                    Assert-ScopedTableBounds $table $package -AllowTinyOuterMarginOverflow -OverflowObserved ([ref]$overflow)
+                    if($overflow){$smallMarginOverflows++}
+                }
             }
+            return $smallMarginOverflows
         }finally{$stream.Dispose()}
     } $Path
 }
@@ -563,7 +569,7 @@ function Invoke-HwpToHwpx {
         $columns=Assert-HwpColumnConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
         $null=Assert-HwpInputConversionContent -Source $source.Data -Actual $actual -AuditedImages:$imageAudited
         Assert-HwpInputStructure $snapshot $source.Data -AuditedImages:$imageAudited -AuditedClickFields:$clickAudited -AuditedFormulaFields:$formulaAudited -AuditedPageNumber:$pageNumberAudited -AuditedHyperlinks:$hyperlinkAudited -AuditedSectionPresentations $sectionPresentations -AuditedColumns $columns
-        Assert-HwpConvertedTableBounds $candidate
+        $smallMarginOverflows=Assert-HwpConvertedTableBounds $candidate
         if((Get-HwpSha256 $kind.Path) -cne $sourceHash -or (Get-HwpSha256 $snapshot) -cne $sourceHash){throw 'HWP source changed during conversion.'}
         Assert-HwpConversionPath $output
         if((Get-HwpSha256 $candidate) -cne $actual.Sha256){throw 'HWPX candidate changed during verification.'}
@@ -575,6 +581,7 @@ function Invoke-HwpToHwpx {
             Engine=$(if($worker.engine -ceq 'HwpForge Rust'){'HwpForge Rust 0.16.11'}else{'HwpForge 0.16.11'});Offline=$true;NativeLayoutVerified=$false;TemporaryPath=$workspace
         }) -Warnings @($layoutWarning)
         if($formulaAudited){$result.Warnings+=@('수식 명령과 저장된 결과는 대조했으나 한컴에서 수식 재계산 동작은 검증하지 않았습니다.')}
+        if($smallMarginOverflows -gt 0){$result.Warnings+=@("표 ${smallMarginOverflows}개의 바깥 여백이 본문 영역을 최대 8 HWP 단위(약 0.03mm) 벗어납니다. 표 자체는 영역 안에 있으나 실제 한컴 배치와 인쇄는 확인이 필요합니다.")}
         if($worker.engine -ceq 'HwpForge Rust' -and $null -ne $worker.PSObject.Properties['nativeHyphenMappingUnverified'] -and $worker.nativeHyphenMappingUnverified -eq $true){$result.Warnings+=@('특수 하이픈은 공개 형식 자료와 설치된 한컴 구성요소의 태그를 기준으로 보존했으며 실제 한컴 저장·표시는 아직 검증하지 못했습니다.')}
     }catch{
         $result=New-HwpResult -Status BLOCKED -Command convert-hwpx -Data ([pscustomobject]@{TemporaryPath=$workspace}) -Errors @($_.Exception.Message)
