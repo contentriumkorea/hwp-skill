@@ -220,17 +220,18 @@ fn native_worker_preserves_stored_table_extent() {
 }
 
 fn run_worker(workspace: &Workspace, input: &[u8]) -> (std::process::Output, Value) {
+    run_worker_mode(workspace, input, false)
+}
+
+fn run_worker_mode(workspace: &Workspace, input: &[u8], candidate: bool) -> (std::process::Output, Value) {
     fs::write(workspace.path("입력.hwp"), input).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_contentrium-hwp-convert"))
-        .current_dir(&workspace.0)
-        .arg("--input")
-        .arg(workspace.path("입력.hwp"))
-        .arg("--output")
-        .arg(workspace.path("결과.hwpx"))
-        .arg("--report")
-        .arg(workspace.path("report.json"))
-        .output()
-        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contentrium-hwp-convert"));
+    command.current_dir(&workspace.0)
+        .arg("--input").arg(workspace.path("입력.hwp"))
+        .arg("--output").arg(workspace.path("결과.hwpx"))
+        .arg("--report").arg(workspace.path("report.json"));
+    if candidate { command.arg("--candidate-mode").arg("image-audit"); }
+    let result = command.output().unwrap();
     let report = serde_json::from_slice(&fs::read(workspace.path("report.json")).unwrap()).unwrap();
     (result, report)
 }
@@ -380,7 +381,7 @@ fn native_worker_preserves_the_paragraph_mark_font_after_a_table() {
 
 #[test]
 fn native_worker_blocks_unsupported_cell_without_output() {
-    for flags in [2, 0x100, 0x400, 0x500] {
+    for flags in [2, 8, 0x200, 0x600, 0x8000] {
         let workspace = Workspace::new();
         let input = clean_fixture(flags);
         let before = Sha256::digest(&input);
@@ -393,6 +394,30 @@ fn native_worker_blocks_unsupported_cell_without_output() {
             Sha256::digest(fs::read(workspace.path("입력.hwp")).unwrap()),
             before
         );
+    }
+}
+
+#[test]
+fn native_worker_requires_explicit_audit_for_hwp_only_cell_state() {
+    for flags in [0x100, 0x400, 0x500] {
+        let workspace = Workspace::new();
+        let input = clean_fixture(flags);
+        let before = Sha256::digest(&input);
+        let (result, report) = run_worker(&workspace, &input);
+        assert!(!result.status.success());
+        assert_eq!(report["warnings"][0]["code"], "CELL_STATE_AUDIT_REQUIRED");
+        assert!(!workspace.path("결과.hwpx").exists());
+        assert_eq!(Sha256::digest(fs::read(workspace.path("입력.hwp")).unwrap()), before);
+
+        let candidate = Workspace::new();
+        let (result, report) = run_worker_mode(&candidate, &input, true);
+        assert!(result.status.success(), "flags={flags:#x}: {report}");
+        assert_eq!(report["status"], "PENDING_AUDIT");
+        assert_eq!(report["audits"], serde_json::json!(["cell_state"]));
+        assert_eq!(report["transientCellCount"], 1);
+        assert_eq!(report["warningCount"], 1);
+        assert!(candidate.path("결과.hwpx").exists());
+        assert_eq!(Sha256::digest(fs::read(candidate.path("입력.hwp")).unwrap()), before);
     }
 }
 

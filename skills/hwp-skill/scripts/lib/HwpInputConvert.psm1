@@ -50,6 +50,23 @@ function Assert-HwpInputStructure {
     }finally{$session.Dispose()}
 }
 
+function Assert-HwpTransientCellState {
+    param($Source,$Worker)
+    $count=0
+    foreach($table in @($Source.Tables)){
+        foreach($cell in @($table.cells)){
+            if(([int]$cell.cellFlagsRaw -band 0x0500) -ne 0){$count++}
+        }
+    }
+    $claimed=$Worker.status -ceq 'PENDING_AUDIT' -and @($Worker.audits) -ccontains 'cell_state'
+    if($count -gt 0){
+        if($Worker.engine -cne 'HwpForge Rust' -or -not $claimed -or
+           $null -eq $Worker.PSObject.Properties['transientCellCount'] -or
+           [long]$Worker.transientCellCount -ne $count){throw 'HWP-only table cell state was not independently verified.'}
+    }elseif($claimed){throw 'Worker reported HWP-only cell state absent from the source.'}
+    return $count
+}
+
 function Assert-HwpConversionPath {
     param([string]$Path)
     $current=[IO.Path]::GetFullPath($Path)
@@ -440,10 +457,11 @@ function Invoke-HwpInputWorker {
         $pending=$false
         if($null -ne $native -and $r.status -ceq 'PENDING_AUDIT' -and $r.engine -ceq 'HwpForge Rust' -and $null -ne $r.PSObject.Properties['warningCount'] -and $null -ne $r.PSObject.Properties['audits']){
             $audits=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$valid=$true
-            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','click','formula','page_number','hyperlink') -or -not $audits.Add([string]$name)){$valid=$false}}
+            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','click','formula','page_number','hyperlink','cell_state') -or -not $audits.Add([string]$name)){$valid=$false}}
             $expected=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             if($audits.Contains('image')){$null=$expected.Add('image.geometry.audit_pending: picture source correspondence and rendering require independent verification')}
             if($audits.Contains('formula')){$null=$expected.Add('field.formula.audit_pending: formula field output requires independent preservation verification')}
+            if($audits.Contains('cell_state')){$null=$expected.Add('table.cell.state.audit_pending: HWP-only cell state requires independent verification and disclosure')}
             foreach($w in @($r.warnings)){if($w.code -cne 'PROJECTION_FALLBACK' -or -not $expected.Remove([string]$w.message)){$valid=$false}}
             $pending=$valid -and $audits.Count -gt 0 -and $r.warningCount -eq @($r.warnings).Count -and $expected.Count -eq 0
         }
@@ -519,6 +537,7 @@ function Invoke-HwpToHwpx {
         if($source.Status -notin @('PASS','PASS_WITH_WARNINGS')){throw ($source.Errors -join ' ')}
         $candidate=Join-Path $workspace 'candidate.hwpx'
         $worker=Invoke-HwpInputWorker -InputPath $snapshot -OutputPath $candidate -Workspace $workspace
+        $transientCellCount=Assert-HwpTransientCellState -Source $source.Data -Worker $worker
         $actual=Get-HwpInspection -LiteralPath $candidate
         if($actual.Sha256 -cne $worker.outputSha256){throw 'Converted candidate differs from worker output.'}
         if($worker.engine -ceq 'HwpForge' -and (Repair-HwpPythonCellMarginInheritance -Path $candidate -Source $source.Data -Actual $actual)){
@@ -581,6 +600,7 @@ function Invoke-HwpToHwpx {
             Engine=$(if($worker.engine -ceq 'HwpForge Rust'){'HwpForge Rust 0.16.11'}else{'HwpForge 0.16.11'});Offline=$true;NativeLayoutVerified=$false;TemporaryPath=$workspace
         }) -Warnings @($layoutWarning)
         if($formulaAudited){$result.Warnings+=@('수식 명령과 저장된 결과는 대조했으나 한컴에서 수식 재계산 동작은 검증하지 않았습니다.')}
+        if($transientCellCount -gt 0){$result.Warnings+=@("표 셀 ${transientCellCount}개의 HWP 작업 상태값은 한컴의 HWPX 저장 방식과 같이 전달되지 않습니다. 원본 HWP는 보존했으며 한컴에서의 실제 표시·편집 상태는 확인이 필요합니다.")}
         if($smallMarginOverflows -gt 0){$result.Warnings+=@("표 ${smallMarginOverflows}개의 바깥 여백이 본문 영역을 최대 8 HWP 단위(약 0.03mm) 벗어납니다. 표 자체는 영역 안에 있으나 실제 한컴 배치와 인쇄는 확인이 필요합니다.")}
         if($worker.engine -ceq 'HwpForge Rust' -and $null -ne $worker.PSObject.Properties['nativeHyphenMappingUnverified'] -and $worker.nativeHyphenMappingUnverified -eq $true){$result.Warnings+=@('특수 하이픈은 공개 형식 자료와 설치된 한컴 구성요소의 태그를 기준으로 보존했으며 실제 한컴 저장·표시는 아직 검증하지 못했습니다.')}
     }catch{

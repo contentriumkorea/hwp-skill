@@ -171,7 +171,7 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
         return Ok(json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":[{"code":"UNVERIFIED_SOURCE_CONTROL"}],"warningCount":1,"error":"Source control has no independent preservation check"}));
     }
     let result = convert_hwp5(&data, &ConvertHwp5Options::default()).map_err(|e| e.to_string())?;
-    let warnings: Vec<Value> = result
+    let mut warnings: Vec<Value> = result
         .warnings
         .iter()
         .take(32)
@@ -209,10 +209,16 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     if bytes.len() as u64 > MAX_BYTES || !bytes.starts_with(b"PK\x03\x04") {
         return Err("Invalid HWPX output".into());
     }
-    let hyphen_inferred = match text_audit::compare(&data, &bytes) {
-        Ok(has_hyphen) => has_hyphen,
+    let (hyphen_inferred, transient_cells) = match text_audit::compare(&data, &bytes) {
+        Ok(summary) => summary,
         Err(reason) => return Ok(json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":[{"code":"PRESERVATION_AUDIT_FAILED"}],"warningCount":1,"error":reason})),
     };
+    if transient_cells > 0 {
+        if !image_audit {
+            return Ok(json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":[{"code":"CELL_STATE_AUDIT_REQUIRED"}],"warningCount":1,"error":"HWP-only cell state requires independent verification and an explicit warning"}));
+        }
+        warnings.push(json!({"code":"PROJECTION_FALLBACK","message":"table.cell.state.audit_pending: HWP-only cell state requires independent verification and disclosure","location":null}));
+    }
     let hash = format!("{:x}", Sha256::digest(&bytes));
     let mut out = OpenOptions::new()
         .write(true)
@@ -229,8 +235,9 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     if pending_formula { audits.push("formula"); }
     if has_page_number { audits.push("page_number"); }
     if has_hyperlink { audits.push("hyperlink"); }
+    if transient_cells > 0 { audits.push("cell_state"); }
     Ok(if !audits.is_empty() {
-        json!({"status":"PENDING_AUDIT","engine":"HwpForge Rust","version":"0.16.11","audits":audits,"warnings":warnings,"warningCount":result.warnings.len(),"outputSha256":hash,"nativeHyphenMappingUnverified":hyphen_inferred})
+        json!({"status":"PENDING_AUDIT","engine":"HwpForge Rust","version":"0.16.11","audits":audits,"warnings":warnings,"warningCount":result.warnings.len()+usize::from(transient_cells>0),"transientCellCount":transient_cells,"outputSha256":hash,"nativeHyphenMappingUnverified":hyphen_inferred})
     } else {
         json!({"status":"PASS","engine":"HwpForge Rust","version":"0.16.11","warnings":[],"warningCount":0,"outputSha256":hash,"nativeHyphenMappingUnverified":hyphen_inferred})
     })

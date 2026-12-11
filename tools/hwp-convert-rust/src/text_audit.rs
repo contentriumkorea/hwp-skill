@@ -186,7 +186,7 @@ fn xml_paragraphs(bytes: &[u8]) -> Result<Vec<Vec<u16>>, String> {
     Ok(out)
 }
 
-pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<bool, String> {
+pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), String> {
     let mut compound =
         cfb::CompoundFile::open(Cursor::new(source)).map_err(|_| "Invalid HWP compound file")?;
     let header = read_bounded(
@@ -270,6 +270,7 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<bool, String> {
     let spacing_styles = crate::spacing_audit::Styles::parse(&docinfo, &target_header)?;
     let font_styles = crate::font_audit::Styles::parse(&docinfo, &target_header)?;
     let mut has_hyphen=false;
+    let mut transient_cells=0usize;
     for (index, path) in sections {
         let raw = read_bounded(
             compound
@@ -312,10 +313,10 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<bool, String> {
         crate::image_placement::compare_section(&body, &xml)?;
         crate::table_margin_audit::compare_section(&body, &xml)?;
         crate::table_placement_audit::compare_section(&body, &xml)?;
-        crate::table_audit::compare_section(&body, &xml)?;
+        transient_cells=transient_cells.checked_add(crate::table_audit::compare_section(&body, &xml)?).ok_or("Too many transient table cells")?;
     }
     pictures.finish(&assets)?;
-    Ok(has_hyphen)
+    Ok((has_hyphen, transient_cells))
 }
 
 #[cfg(test)]

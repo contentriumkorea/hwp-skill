@@ -54,8 +54,9 @@ fn four_u16(bytes: &[u8], offset: usize) -> Result<[u32; 4], String> {
     ])
 }
 
-fn native_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
+fn native_tables(bytes: &[u8]) -> Result<(Vec<Table>, usize), String> {
     let mut out: Vec<Table> = Vec::new();
+    let mut transient_cells = 0usize;
     let mut stack: Vec<(u32, usize)> = Vec::new();
     let mut at = 0usize;
     while at < bytes.len() {
@@ -117,9 +118,10 @@ fn native_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
                 return Err("Truncated HWP cell".into());
             };
             let flags = if base == 8 { u16at(data, 6)? } else { 0 };
-            if flags & !0x5 != 0 {
+            if flags & !0x0505 != 0 {
                 return Err("Unsupported HWP cell flags".into());
             }
+            if flags & 0x0500 != 0 { transient_cells += 1; }
             let props = u32at(data, base - 4)?;
             let direction = props & 7;
             let wrap = (props >> 3) & 3;
@@ -150,7 +152,7 @@ fn native_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
         }
         at = end;
     }
-    Ok(out)
+    Ok((out, transient_cells))
 }
 
 fn attribute(e: &BytesStart<'_>, name: &str) -> Result<String, String> {
@@ -417,8 +419,8 @@ fn validate_grid(table: &Table) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn compare_section(source: &[u8], target: &[u8]) -> Result<(), String> {
-    let mut a = native_tables(source)?;
+pub(crate) fn compare_section(source: &[u8], target: &[u8]) -> Result<usize, String> {
+    let (mut a, transient_cells) = native_tables(source)?;
     let mut b = xml_tables(target)?;
     if a.len() != b.len() {
         return Err("HWP and HWPX table count differs".into());
@@ -431,7 +433,7 @@ pub(crate) fn compare_section(source: &[u8], target: &[u8]) -> Result<(), String
         }
         validate_grid(left)?;
     }
-    Ok(())
+    Ok(transient_cells)
 }
 
 #[cfg(test)]
@@ -457,10 +459,11 @@ mod tests {
 
     #[test]
     fn native_audit_independently_rejects_unknown_cell_flags() {
-        for flags in [0, 1, 4, 5] {
-            assert!(native_tables(&hwp_table_with_flags(flags)).is_ok());
+        for flags in [0, 1, 4, 5, 0x100, 0x400, 0x500, 0x505] {
+            let (_, count) = native_tables(&hwp_table_with_flags(flags)).unwrap();
+            assert_eq!(count, usize::from(flags & 0x500 != 0));
         }
-        for flags in [2, 8, 0x100, 0x400, 0x500, 0x8000] {
+        for flags in [2, 8, 0x200, 0x600, 0x8000] {
             assert_eq!(native_tables(&hwp_table_with_flags(flags)).unwrap_err(), "Unsupported HWP cell flags");
         }
     }

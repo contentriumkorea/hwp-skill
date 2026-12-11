@@ -27,6 +27,7 @@ jobs:
           Copy-Item -LiteralPath $source -Destination $dest -Force
           $manifestPath = 'skills/hwp-skill/vendor/native-hwp-convert/manifest.json'
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $manifest.version = '0.2.0'
           $entry = @($manifest.artifacts | Where-Object platform -CEQ 'windows-x64')
           if ($entry.Count -ne 1) { throw 'Unexpected Windows worker manifest' }
           $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -106,6 +107,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $manifestPath = Join-Path $vendor 'manifest.json'
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $manifest.version = '0.2.0'
           $entries = @($manifest.artifacts | Where-Object platform -CEQ $platform)
           if ($entries.Count -ne 1 -or $entries[0].file -cne "$platform/contentrium-hwp-convert") { throw 'Unexpected macOS manifest entry' }
           $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()

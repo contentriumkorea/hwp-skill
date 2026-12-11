@@ -125,6 +125,22 @@ Describe 'Bundled offline HWP input conversion' {
     }
 }
 
+Describe 'HWP-only table cell state verification' {
+    It 'requires a matching native audit and count before disclosing state loss' {
+        $source=[pscustomobject]@{Tables=@([pscustomobject]@{cells=@([pscustomobject]@{cellFlagsRaw=0x0100},[pscustomobject]@{cellFlagsRaw=0x0500},[pscustomobject]@{cellFlagsRaw=0})})}
+        $worker=[pscustomobject]@{status='PENDING_AUDIT';engine='HwpForge Rust';audits=@('cell_state');transientCellCount=2}
+        (& (Get-Module HwpInputConvert) {param($s,$w) Assert-HwpTransientCellState $s $w} $source $worker) | Should Be 2
+        $worker.transientCellCount=1
+        {& (Get-Module HwpInputConvert) {param($s,$w) Assert-HwpTransientCellState $s $w} $source $worker} | Should Throw 'not independently verified'
+        $worker.transientCellCount=2;$worker.audits=@('image')
+        {& (Get-Module HwpInputConvert) {param($s,$w) Assert-HwpTransientCellState $s $w} $source $worker} | Should Throw 'not independently verified'
+        $worker.audits=@('cell_state');$worker.engine='HwpForge'
+        {& (Get-Module HwpInputConvert) {param($s,$w) Assert-HwpTransientCellState $s $w} $source $worker} | Should Throw 'not independently verified'
+        $worker.engine='HwpForge Rust';$source.Tables[0].cells=@([pscustomobject]@{cellFlagsRaw=0})
+        {& (Get-Module HwpInputConvert) {param($s,$w) Assert-HwpTransientCellState $s $w} $source $worker} | Should Throw 'absent from the source'
+    }
+}
+
 Describe 'Independent HWP input style verification' {
     BeforeAll {
         $script:styleRoot=Join-Path $TestDrive 'unpromoted-style-candidate'

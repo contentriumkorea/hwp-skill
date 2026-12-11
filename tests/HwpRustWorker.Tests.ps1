@@ -9,6 +9,8 @@ elseif([Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.Inter
 }
 $binary=if($platform){Join-Path $vendor ($platform+'/'+$workerName)}else{''}
 $nativeAvailable=$platform -ceq 'windows-x64' -or ($platform -and (Test-Path -LiteralPath $binary -PathType Leaf))
+$workerManifest=Join-Path $vendor 'manifest.json'
+$cellStateSupported=(Test-Path -LiteralPath $workerManifest) -and ((Get-Content -LiteralPath $workerManifest -Raw | ConvertFrom-Json).version -ceq '0.2.0')
 $imageFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/images/real_crop_vs_original_two_objects.hwp'
 $imageFixtureDirectory=Split-Path -Parent $imageFixture
 $underlineFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/user_samples/sample-char-underline-variants.hwp'
@@ -250,7 +252,7 @@ Describe 'Offline Rust HWP converter' {
         if($null -eq $cell -or $cell.payload.Length -lt 34){throw 'Missing test cell'}
         $offset=[int]$cell.offset+4
         if((([BitConverter]::ToUInt32($body,[int]$cell.offset) -shr 20) -band 0xfff) -eq 0xfff){$offset+=4}
-        $body[$offset+7]=$body[$offset+7] -bor 1
+        $body[$offset+7]=$body[$offset+7] -bor 2
         $input=Join-Path $TestDrive 'cell-diagnostic.hwp';$output=Join-Path $TestDrive 'cell-diagnostic.hwpx'
         Write-ConversionCompoundFile -Path $input -RootStreams @{FileHeader=$header;DocInfo=$doc} -BodyStreams @{Section0=$body}
         $before=(Get-FileHash -LiteralPath $input).Hash
@@ -260,6 +262,32 @@ Describe 'Offline Rust HWP converter' {
         $raw | Should Match 'UNVERIFIED_CELL_FLAGS'
         Test-Path -LiteralPath $output | Should Be $false
         (Get-FileHash -LiteralPath $input).Hash | Should Be $before
+    }
+    It 'audits and discloses HWP-only cell state while preserving the original' -Skip:((-not $nativeAvailable) -or (-not $cellStateSupported)) {
+        foreach($flags in @(1,4,5)){
+            $clean=Join-Path $TestDrive ("state-clean-$flags.hwp");New-RustTestCleanHwp $clean
+            $reader=[Contentrium.HwpSkill.CompoundFileReader]::Open($clean)
+            try{$header=$reader.ReadStream('','FileHeader',1MB);$doc=$reader.ReadStream('','DocInfo',1MB);$body=$reader.ReadStream('BodyText','Section0',1MB)}finally{$reader.Dispose()}
+            $tableSeen=$false;$cell=$null
+            foreach($record in @(Get-HwpPortableRecords $body)){
+                if($record.tagId -eq 0x4D){$tableSeen=$true}
+                elseif($tableSeen -and $record.tagId -eq 0x48){$cell=$record;break}
+            }
+            if($null -eq $cell -or $cell.payload.Length -lt 34){throw 'Missing test cell'}
+            $offset=[int]$cell.offset+4
+            if((([BitConverter]::ToUInt32($body,[int]$cell.offset) -shr 20) -band 0xfff) -eq 0xfff){$offset+=4}
+            $body[$offset+7]=$body[$offset+7] -bor $flags
+            $input=Join-Path $TestDrive ("state-$flags.hwp");$output=Join-Path $TestDrive ("state-$flags.hwpx")
+            Write-ConversionCompoundFile -Path $input -RootStreams @{FileHeader=$header;DocInfo=$doc} -BodyStreams @{Section0=$body}
+            $before=(Get-FileHash -LiteralPath $input).Hash
+            $raw=(& $shell -NoProfile -NonInteractive -File $cli convert-hwpx -LiteralPath $input -OutputPath $output) -join "`n"
+            $LASTEXITCODE | Should Be 0
+            $result=$raw|ConvertFrom-Json
+            $result.status | Should Be 'PASS_WITH_WARNINGS'
+            ($result.warnings -join ' ') | Should Match '작업 상태값'
+            Test-Path -LiteralPath $output | Should Be $true
+            (Get-FileHash -LiteralPath $input).Hash | Should Be $before
+        }
     }
     It 'converts a supported hyperlink only after independent source-to-output auditing' -Skip:(-not $nativeAvailable) {
         $before=(Get-FileHash -LiteralPath $hyperlinkFixture).Hash

@@ -3899,11 +3899,15 @@ fn project_table_cell_with_images(
         top: HwpUnit::new(i32::from(cell.margin.top)).unwrap_or(HwpUnit::ZERO),
         bottom: HwpUnit::new(i32::from(cell.margin.bottom)).unwrap_or(HwpUnit::ZERO),
     });
-    if cell.unsupported_flags != 0 {
+    // Hancom 2024's HWPX cell export omits the two HWP-only transient
+    // working-state bits. The outer worker independently audits and reports
+    // their presence; every other unsupported flag must still block.
+    let unsupported = cell.unsupported_flags & !0x0500;
+    if unsupported != 0 {
         push_projection_fallback(
             &mut projection_images.warnings,
             "table.cell.flags",
-            format!("row={} col={} unsupported_hwp5_cell_flags={:#x}", cell.row, cell.column, cell.unsupported_flags),
+            format!("row={} col={} unsupported_hwp5_cell_flags={:#x}", cell.row, cell.column, unsupported),
         );
     }
     match core_table_cell_vertical_align(cell.vertical_align) {
