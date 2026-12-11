@@ -71,8 +71,11 @@ fn clean_fixture(cell_flags: u16) -> Vec<u8> {
 }
 
 fn fixture_with_auto_spacing(flags: u32) -> Vec<u8> {
+    with_auto_spacing(clean_fixture(0), flags)
+}
+
+fn with_auto_spacing(input: Vec<u8>, flags: u32) -> Vec<u8> {
     assert_eq!(flags & !0x30, 0);
-    let input = clean_fixture(0);
     let mut compound = cfb::CompoundFile::open(Cursor::new(input)).unwrap();
     let mut info = Vec::new();
     compound.open_stream("/DocInfo").unwrap().read_to_end(&mut info).unwrap();
@@ -114,6 +117,18 @@ fn native_worker_preserves_automatic_spacing_without_changing_input() {
         assert!(header.contains(&expected), "flags={flags:x}");
         assert_eq!(Sha256::digest(fs::read(workspace.path("입력.hwp")).unwrap()), before);
     }
+}
+
+#[test]
+fn automatic_spacing_does_not_allow_unsupported_cell_flags() {
+    let workspace = Workspace::new();
+    let input = with_auto_spacing(clean_fixture(0x0200), 0x30);
+    let before = Sha256::digest(&input);
+    let (result, report) = run_worker(&workspace, &input);
+    assert!(!result.status.success());
+    assert_eq!(report["status"], "BLOCKED");
+    assert!(!workspace.path("결과.hwpx").exists());
+    assert_eq!(Sha256::digest(fs::read(workspace.path("입력.hwp")).unwrap()), before);
 }
 
 fn clean_fixture_with_margins(cell_flags: u16, margins: Option<[u16; 4]>) -> Vec<u8> {
