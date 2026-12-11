@@ -317,7 +317,8 @@ function Assert-HwpInputStyles {
         $left=@($a.charShapeRuns);$right=@($b.charShapeRuns)
         if($left.Count -eq 0 -or $right.Count -eq 0 -or $left[0].textStart -ne 0 -or $right[0].start -ne 0){throw 'Missing initial font run during conversion verification.'}
         if($a.text.Length -eq 0){
-            if(-not (Test-HwpConversionTextEqual $nativeChars[[long]$left[0].charShapeId] $xmlChars[[long]$right[0].charShapeId])){throw 'Converted empty paragraph font properties differ.'}
+            # Hidden control runs can precede the run for the paragraph mark.
+            if(-not (Test-HwpConversionTextEqual $nativeChars[[long]$left[-1].charShapeId] $xmlChars[[long]$right[-1].charShapeId])){throw 'Converted empty paragraph font properties differ.'}
             continue
         }
         $positions=[Collections.Generic.SortedSet[long]]::new()

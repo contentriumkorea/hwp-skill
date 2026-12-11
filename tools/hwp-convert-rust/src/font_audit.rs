@@ -237,7 +237,14 @@ impl Styles {
             }
             points.sort_unstable();
             points.dedup();
-            let (mut ai, mut bi) = (0usize, 0usize);
+            // A paragraph can have control-only runs before its paragraph mark.
+            // For an empty paragraph, the final run styles that mark; comparing
+            // the first run instead mistakes an invisible control's font for it.
+            let (mut ai, mut bi) = if *len == 0 {
+                (a.len() - 1, b.runs.len() - 1)
+            } else {
+                (0usize, 0usize)
+            };
             for p in points {
                 if *len > 0 {
                     while ai + 1 < a.len() && a[ai + 1].0 <= p {
@@ -323,5 +330,28 @@ mod tests {
         assert!(styles.compare_section(&body, bad).unwrap_err().starts_with(
             "HWP and HWPX font properties differ: height;"
         ));
+
+        // A control has one font but the final paragraph mark has another.
+        // Hancom-saved HWP/HWPX examples have this shape around a table.
+        let mut body = Vec::new();
+        let mut record = |tag: u32, payload: &[u8]| {
+            body.extend_from_slice(&((payload.len() as u32) << 20 | tag).to_le_bytes());
+            body.extend_from_slice(payload);
+        };
+        record(0x42, &[0; 22]);
+        let mut text = vec![2, 0];
+        text.extend_from_slice(&[0; 14]);
+        text.extend_from_slice(&[13, 0]);
+        record(0x43, &text);
+        let mut runs = Vec::new();
+        for value in [0u32, 0, 8, 1] {
+            runs.extend_from_slice(&value.to_le_bytes());
+        }
+        record(0x44, &runs);
+        let good = br#"<s><p><run charPrIDRef="10"><tbl/></run><run charPrIDRef="20"><t/></run></p></s>"#;
+        styles.compare_section(&body, good).unwrap();
+        // The first control run matches, but the paragraph mark does not.
+        let bad = br#"<s><p><run charPrIDRef="10"><tbl/></run><run charPrIDRef="10"><t/></run></p></s>"#;
+        assert!(styles.compare_section(&body, bad).unwrap_err().contains("empty=true"));
     }
 }

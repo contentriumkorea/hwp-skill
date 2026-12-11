@@ -174,7 +174,18 @@ Describe 'Independent HWP input style verification' {
         $empty=@($a.Paragraphs|Where-Object {$_.text.Length -eq 0})[0]
         $different=$a.Resources.charShapes[0].PSObject.Copy();$different.id=9000;$different.fontSizeRaw=999
         $a.Resources.charShapes+=@($different)
-        $empty.charShapeRuns[0].charShapeId=9000
+        $empty.charShapeRuns[-1].charShapeId=9000
+        {Assert-HwpInputConversionContent $s $a} | Should Throw 'font'
+    }
+    It 'uses the paragraph mark font after hidden control-only runs' {
+        $source=@($s.Paragraphs|Where-Object {$_.text.Length -eq 0})[0]
+        $target=$a.Paragraphs[$source.index]
+        $different=$a.Resources.charShapes[0].PSObject.Copy();$different.id=9000;$different.fontSizeRaw=999
+        $a.Resources.charShapes+=@($different)
+        $control=[pscustomobject]@{start=0;charShapeId=9000}
+        $target.charShapeRuns=@($control)+@($target.charShapeRuns)
+        Assert-HwpInputConversionContent $s $a | Should Be $true
+        $target.charShapeRuns[-1].charShapeId=9000
         {Assert-HwpInputConversionContent $s $a} | Should Throw 'font'
     }
     It 'accepts the unchanged independently comparable style projection' {

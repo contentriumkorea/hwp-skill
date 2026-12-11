@@ -65,6 +65,16 @@ function Get-IndexLegacyInspection([string]$Path) {
 }
 
 Describe 'Inspection-scoped element ordinals preserve canonical addresses' {
+    It 'preserves whitespace-only text runs without counting XML indentation' {
+        $path=Join-Path $TestDrive 'whitespace-runs.hwpx'
+        $xml='<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">'+"`n  "+'<hp:p id="0" paraPrIDRef="0" styleIDRef="0">'+"`n    "+'<hp:run charPrIDRef="0"><hp:t>A</hp:t></hp:run>'+"`n    "+'<hp:run charPrIDRef="0"><hp:t>  </hp:t></hp:run>'+"`n    "+'<hp:run charPrIDRef="0"><hp:t>B</hp:t></hp:run>'+"`n  "+'</hp:p>'+"`n"+'</hs:sec>'
+        New-IndexFixture $path $xml
+        $actual=Get-HwpxPackageInspection -LiteralPath $path
+        $actual.Data.Paragraphs[0].text | Should BeExactly 'A  B'
+        @($actual.Data.Paragraphs[0].charShapeRuns).Count | Should Be 3
+        $actual.Data.Paragraphs[0].charShapeRuns[1].text | Should BeExactly '  '
+        $actual.Data.Paragraphs[0].charShapeRuns[2].start | Should Be 3
+    }
     It 'reads special spaces in order in indexed paragraphs and runs' {
         $path=Join-Path $TestDrive 'special-spaces.hwpx'
         $xml='<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"><hp:p id="0" paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0"><hp:t>A<hp:nbSpace/>B<hp:fwSpace/>C<hp:hypen/>D</hp:t></hp:run></hp:p></hs:sec>'

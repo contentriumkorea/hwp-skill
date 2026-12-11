@@ -929,6 +929,11 @@ fn project_paragraph_with_images(
         )
     };
 
+    // A control-only paragraph may carry a different font on its terminal
+    // paragraph mark. Hancom emits an additional empty run in that case.
+    // Keep the object run intact and explicitly preserve the mark's shape.
+    preserve_empty_paragraph_mark(hwp_para, &mut projected.paragraph);
+
     // Carry inline `<hp:tab>` attributes (width / leader / type) by
     // lifting `RunContent::Text(String)` runs that contain `\t` into
     // `RunContent::InlineText(InlineText)` whenever the matching tab
@@ -951,6 +956,27 @@ fn project_paragraph_with_images(
     }
 
     projected
+}
+
+fn preserve_empty_paragraph_mark(source: &Hwp5Paragraph, target: &mut Paragraph) {
+    use crate::schema::section::TextSegment;
+    if !matches!(source.text_segments.last(), Some(TextSegment::ParaBreak))
+        || source.text_segments.iter().filter(|s| matches!(s, TextSegment::ParaBreak)).count() != 1
+        || source.text_segments.iter().any(|s| match s {
+            TextSegment::Text(text) => !text.is_empty(),
+            TextSegment::SectionColumnDef { .. } | TextSegment::ControlRef { .. }
+            | TextSegment::ExtendedControlRef { .. } | TextSegment::ParaBreak => false,
+            _ => true,
+        })
+    {
+        return;
+    }
+    let Some(mark) = source.char_shape_runs.last() else { return };
+    let shape = CharShapeIndex::new(mark.char_shape_id as usize);
+    if target.runs.last().is_none_or(|last| last.char_shape_id != shape) {
+        target.runs.push(Run::text("", shape));
+        target.layout_cache = None;
+    }
 }
 
 fn normalize_simple_section_char_runs(hwp_para: &Hwp5Paragraph) -> Option<Hwp5Paragraph> {
@@ -4201,6 +4227,31 @@ mod tests {
         p.char_shape_runs[1].position = 16;
         p.text_segments.insert(2, TextSegment::ControlRef { extra: [0; 14] });
         assert!(normalize_simple_section_char_runs(&p).is_none());
+    }
+
+    #[test]
+    fn preserves_terminal_shape_after_an_object_only_paragraph() {
+        use crate::schema::section::TextSegment;
+        let mut source = _make_paragraph_with_runs("\u{fffc}", vec![
+            Hwp5CharShapeRun { position: 0, char_shape_id: 6 },
+            Hwp5CharShapeRun { position: 8, char_shape_id: 8 },
+        ]);
+        source.text_segments = vec![TextSegment::ControlRef { extra: [0; 14] }, TextSegment::ParaBreak];
+        let mut target = Paragraph::with_runs(
+            vec![Run::table(Table::new(vec![]), CharShapeIndex::new(6))],
+            ParaShapeIndex::new(0),
+        );
+        preserve_empty_paragraph_mark(&source, &mut target);
+        assert_eq!(target.runs.len(), 2);
+        assert_eq!(target.runs[0].char_shape_id, CharShapeIndex::new(6));
+        assert_eq!(target.runs[1].char_shape_id, CharShapeIndex::new(8));
+        assert!(matches!(&target.runs[1].content, RunContent::Text(text) if text.is_empty()));
+        preserve_empty_paragraph_mark(&source, &mut target);
+        assert_eq!(target.runs.len(), 2, "do not append a duplicate terminal run");
+        source.text_segments.insert(1, TextSegment::Text("visible".into()));
+        let mut other = Paragraph::with_runs(vec![Run::text("visible", CharShapeIndex::new(6))], ParaShapeIndex::new(0));
+        preserve_empty_paragraph_mark(&source, &mut other);
+        assert_eq!(other.runs.len(), 1, "visible paragraphs use their normal projection");
     }
 
     #[test]

@@ -308,7 +308,9 @@ function Read-HwpxXmlEntry {
         try {
             $document = [Xml.XmlDocument]::new()
             $document.XmlResolver = $null
-            $document.PreserveWhitespace = $false
+            # Whitespace-only hp:t nodes are document content, not XML layout.
+            # The text walker excludes indentation outside paragraph text nodes.
+            $document.PreserveWhitespace = $true
             $document.Load($reader)
             $document
         }

@@ -328,6 +328,57 @@ fn native_worker_converts_synthetic_table_without_changing_source() {
 }
 
 #[test]
+fn native_worker_preserves_the_paragraph_mark_font_after_a_table() {
+    let original = clean_fixture(0);
+    let mut source = cfb::CompoundFile::open(Cursor::new(original.as_slice())).unwrap();
+    let header = read_stream(&mut source, "/FileHeader");
+    let docinfo = read_stream(&mut source, "/DocInfo");
+    let mut body = read_stream(&mut source, "/BodyText/Section0");
+    let (mut root_header, mut root_runs, mut at) = (None, None, 0usize);
+    while at < body.len() {
+        let word = u32::from_le_bytes(body[at..at+4].try_into().unwrap());
+        let tag = word & 0x3ff;
+        let level = (word >> 10) & 0x3ff;
+        let mut size = (word >> 20) as usize;
+        let extra = if size == 0xfff { size = u32::from_le_bytes(body[at+4..at+8].try_into().unwrap()) as usize; 4 } else { 0 };
+        let start = at + 4 + extra;
+        let end = start + size;
+        if tag == 0x42 && level == 0 { root_header = Some(start); root_runs = None; }
+        if tag == 0x44 && level == 1 { root_runs = Some((at, start, end)); }
+        if tag == 0x47 && level == 1 && body.get(start..start+4) == Some(b" lbt") { break; }
+        at = end;
+    }
+    let header_offset = root_header.expect("table anchor paragraph");
+    let (record_offset, payload, end) = root_runs.expect("table anchor font runs");
+    assert_eq!(end - payload, 8);
+    assert_eq!(u32::from_le_bytes(body[payload+4..payload+8].try_into().unwrap()), 0);
+    body[header_offset+12..header_offset+14].copy_from_slice(&2u16.to_le_bytes());
+    let word = u32::from_le_bytes(body[record_offset..record_offset+4].try_into().unwrap());
+    body[record_offset..record_offset+4].copy_from_slice(&((word & 0xfffff) | (16u32 << 20)).to_le_bytes());
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&8u32.to_le_bytes()); // after the eight-unit table marker
+    extra.extend_from_slice(&2u32.to_le_bytes()); // fixture's 9-point character shape
+    body.splice(end..end, extra);
+    let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    compound.create_stream("/FileHeader").unwrap().write_all(&header).unwrap();
+    compound.create_stream("/DocInfo").unwrap().write_all(&docinfo).unwrap();
+    compound.create_storage("/BodyText").unwrap();
+    compound.create_stream("/BodyText/Section0").unwrap().write_all(&body).unwrap();
+    let input = compound.into_inner().into_inner();
+    let workspace = Workspace::new();
+    let before = Sha256::digest(&input);
+    let (result, report) = run_worker(&workspace, &input);
+    assert!(result.status.success(), "{report:?}");
+    assert_eq!(report["status"], "PASS");
+    let output = fs::read(workspace.path("결과.hwpx")).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(output)).unwrap();
+    let mut section = String::new();
+    zip.by_name("Contents/section0.xml").unwrap().read_to_string(&mut section).unwrap();
+    assert!(section.contains(r#"</hp:tbl></hp:run><hp:run charPrIDRef="2"><hp:t/></hp:run>"#));
+    assert_eq!(Sha256::digest(fs::read(workspace.path("입력.hwp")).unwrap()), before);
+}
+
+#[test]
 fn native_worker_blocks_unsupported_cell_without_output() {
     for flags in [2, 0x100, 0x400, 0x500] {
         let workspace = Workspace::new();
