@@ -134,6 +134,10 @@ Describe 'HWP 엔진 기능 스냅샷' {
 
     It '기본 기능 스냅샷이 공개 JSON 스키마를 통과한다' {
         $snapshot = New-DeterministicCapabilitySnapshot
+        $snapshot.inputConversion.nativePlatforms | Should Contain 'windows-x64'
+        $snapshot.inputConversion.nativePlatforms | Should Contain 'macos-x64'
+        $snapshot.inputConversion.nativePlatforms | Should Contain 'macos-arm64'
+        $snapshot.inputConversion.requiresCPythonForFallback | Should Be '3.9+'
         $json = ConvertTo-SnapshotJson $snapshot
 
         $json | Test-CapabilityJson -SchemaFile $capabilitySchema | Should Be $true

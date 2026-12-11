@@ -16,7 +16,9 @@
       "required":["command","engine","bundled","requiresCPython","runtimeCheckedOnConversion","requiresHancom","reference"],
       "properties": {
         "command":{"const":"convert-hwpx"},"engine":{"type":"string"},"bundled":{"type":"boolean"},
-        "requiresCPython":{"type":"string"},"runtimeCheckedOnConversion":{"const":true},
+        "requiresCPython":{"type":"string"},"requiresCPythonForFallback":{"type":"string"},
+        "nativePlatforms":{"type":"array","items":{"enum":["windows-x64","macos-x64","macos-arm64"]},"uniqueItems":true},
+        "runtimeCheckedOnConversion":{"const":true},
         "requiresHancom":{"const":false},"reference":{"type":"string"}
       }
     },
