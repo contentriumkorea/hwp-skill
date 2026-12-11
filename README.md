@@ -89,6 +89,7 @@ npx skills@latest add contentriumkorea/hwp-skill --skill hwp-skill --global --ag
 
 **2.7.1 표 잘림·작성 영역 검사 개선**은 [표 통합 제어 안내](skills/hwp-skill/references/tables.md)를
 참고하세요. 긴 셀의 쪽 나눔 설정과 표·중첩 표의 경계 검사를 보강했습니다.
+셀 간격이 있는 병합되지 않은 표는 저장된 크기와 간격이 일치할 때 경계를 검사합니다. 간격이 있는 표의 구조 편집은 별도 검증 전까지 제한됩니다.
 실제 한컴 조판·인쇄 검증과는 구분합니다. 문단 이동·명명 스타일 적용/복제·셀 대각선은
 [추가 부분 편집 안내](skills/hwp-skill/references/remaining-editing.md)에 있습니다.
 

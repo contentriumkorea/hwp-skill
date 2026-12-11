@@ -339,7 +339,16 @@ function Get-ScopedTableMinimumHeight {
     if($Depth -gt 8){throw 'Nested minimum-height analysis exceeds eight levels.'}
     $size=Get-ScopedOneChild $Table 'hp:sz'
     if($size.GetAttribute('heightRelTo') -cne 'ABSOLUTE'){throw 'Minimum table height requires absolute stored geometry.'}
-    $grid=Get-ScopedTableGrid $Table;$prefix=[long[]]::new($grid.RowCount+1)
+    $grid=Get-ScopedTableGrid $Table -AllowSpacingForBounds;$prefix=[long[]]::new($grid.RowCount+1)
+    $spacing=Get-ScopedXmlInteger $Table 'cellSpacing'
+    if($spacing -gt 0){
+        # Native Hancom examples include a gap at each outer edge and between
+        # unmerged tracks.  Refuse merged/ambiguous spacing instead of guessing.
+        if(@($grid.Cells|Where-Object {$_.RowSpan -ne 1 -or $_.ColumnSpan -ne 1}).Count -gt 0){throw 'Table bounds cannot resolve spacing with merged cells.'}
+        [long]$expectedWidth=($grid.Widths|Measure-Object -Sum).Sum+[long]($grid.ColumnCount+1)*$spacing
+        [long]$expectedHeight=($grid.Heights|Measure-Object -Sum).Sum+[long]($grid.RowCount+1)*$spacing
+        if((Get-ScopedXmlInteger $size 'width' 1) -ne $expectedWidth -or (Get-ScopedXmlInteger $size 'height' 1) -ne $expectedHeight){throw 'Table spacing and stored dimensions disagree.'}
+    }
     for($end=1;$end -le $grid.RowCount;$end++){
         $prefix[$end]=$prefix[$end-1]
         foreach($cell in $grid.Cells){
@@ -348,7 +357,7 @@ function Get-ScopedTableMinimumHeight {
             $prefix[$end]=[Math]::Max($prefix[$end],$prefix[$cell.Row]+$height)
         }
     }
-    return [long][Math]::Max((Get-ScopedXmlInteger $size 'height' 1),$prefix[$grid.RowCount])
+    return [long][Math]::Max((Get-ScopedXmlInteger $size 'height' 1),$prefix[$grid.RowCount]+[long]($grid.RowCount+1)*$spacing)
 }
 
 function Assert-ScopedTableBounds {

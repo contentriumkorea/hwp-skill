@@ -333,12 +333,12 @@ function Get-ScopedOneChild {
 }
 
 function Get-ScopedTableGrid {
-    param([Xml.XmlElement]$Table)
+    param([Xml.XmlElement]$Table,[switch]$AllowSpacingForBounds)
     $ns = New-ScopedNamespaces $Table.OwnerDocument
     $rowCount = Get-ScopedXmlInteger $Table 'rowCnt' 1 256
     $columnCount = Get-ScopedXmlInteger $Table 'colCnt' 1 256
     if ($rowCount*$columnCount -gt 4096) { throw 'Table exceeds 4096 grid positions.' }
-    if ((Get-ScopedXmlInteger $Table 'cellSpacing') -ne 0) { throw 'Table edits require zero cellSpacing.' }
+    if ((Get-ScopedXmlInteger $Table 'cellSpacing') -ne 0 -and -not $AllowSpacingForBounds) { throw 'Table edits require zero cellSpacing.' }
     foreach ($flag in @('protect','lock')) {
         if ($Table.HasAttribute($flag) -and $Table.GetAttribute($flag) -cnotin @('0','false')) { throw "Protected table: $flag." }
     }
