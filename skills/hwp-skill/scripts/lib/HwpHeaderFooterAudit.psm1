@@ -19,7 +19,10 @@ function Assert-HwpHeaderFooterSectionForAudit {
                     if($visible -or $other -or [BitConverter]::ToUInt16($bytes,$at+14) -ne 16){throw 'Unsupported HWP header/footer position.'}
                     $markers.Add([pscustomobject]@{paragraph=$root;kind=$id})
                     $seenHeaderFooter=$true
-                }elseif($extended){if($root -ne 0 -or $seenHeaderFooter -or $id -cnotin @('dces','dloc')){$other=$true}}
+                }elseif($extended){
+                    if($seenHeaderFooter -and $id -cin @('dces','dloc')){throw 'Unsupported HWP section or column control after header/footer.'}
+                    if($root -ne 0 -or $seenHeaderFooter -or $id -cnotin @('dces','dloc')){$other=$true}
+                }
                 elseif($ch -ge 32 -or $ch -in @(9,10,24,30,31)){$visible=$true}
                 $at+=$size
             }

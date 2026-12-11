@@ -31,6 +31,7 @@ fn native(bytes: &[u8]) -> Result<Vec<Control>, String> {
                     seen_header_footer=true;
                 } else if extended {
                     let id=&data[pos+2..pos+6];
+                    if seen_header_footer && (id==b"dces" || id==b"dloc") {return Err("Unsupported HWP section or column control after header/footer".into());}
                     if anchor!=0 || seen_header_footer || (id!=b"dces" && id!=b"dloc") {other_control=true;}
                 } else if ch>=32 || matches!(ch,9|10|24|30|31) {visible=true;}
                 pos+=size;
@@ -210,6 +211,9 @@ mod tests {
             assert!(compare_section(&src,rendered.replacen(from,to,1).as_bytes()).is_err());
         }
         let mut invalid=src.clone();let at=invalid.windows(4).position(|b|b==b"daeh").unwrap();invalid[at-2]=17;assert!(native(&invalid).is_err());
+        let mut column=marker(b"dloc");column[0]=2;column[14]=2;
+        let mut invalid_order=record(0x42,0,&[0;22]);let mut text=marker(b"daeh");text.extend(column);invalid_order.extend(record(0x43,1,&text));
+        assert!(native(&invalid_order).is_err());
     }
     #[test]
     fn restores_available_real_hwp_header_positions(){

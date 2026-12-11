@@ -48,4 +48,9 @@ Describe 'Independent HWP header and footer audit' {
         $records[6].payload=[byte[]]($column+([byte[]](New-HfMarker 'toof')))
         {Assert-HwpHeaderFooterSectionForAudit $records (New-HfTarget)} | Should Throw
     }
+    It 'rejects a column definition after a header marker' {
+        $records=New-HfRecords;$column=[byte[]](New-HfMarker 'dloc');$column[0]=2;$column[14]=2
+        $records[1].payload=[byte[]](([byte[]](New-HfMarker 'daeh'))+$column)
+        {Assert-HwpHeaderFooterSectionForAudit $records (New-HfTarget)} | Should Throw
+    }
 }
