@@ -58,6 +58,9 @@ jobs:
           retention-days: 7
   macos-native-integration:
     name: macOS Rust skill integration (${{ matrix.os }})
+    # Let the portable macOS job finish before requesting the native runners.
+    # This avoids competing for scarce macOS capacity within the same run.
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -154,7 +157,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # Both macOS architectures run this same Rust suite in
+        # macos-native-integration; a third Mac job duplicates that coverage.
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
