@@ -32,6 +32,7 @@ mod hyperlink_patch;
 mod section_data_audit;
 mod section_presentation;
 mod wrap_audit;
+mod header_footer;
 
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
 const SIGNATURE: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
@@ -123,7 +124,7 @@ fn blocked_reason_codes(warnings: &[ConvertOpsWarning]) -> Vec<&'static str> {
 
 fn is_supported_control_for_review(id: &str) -> bool {
     // The final caller still independently checks every supported record.
-    matches!(id, "0x73656364" | "0x636F6C64" | "0x74626C20" | "0x67736F20" | "0x25666D75" | "0x25636C6B" | "0x70676E70" | "0x25686C6B")
+    matches!(id, "0x73656364" | "0x636F6C64" | "0x74626C20" | "0x67736F20" | "0x25666D75" | "0x25636C6B" | "0x70676E70" | "0x25686C6B" | "0x68656164" | "0x666F6F74")
 }
 
 fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Result<Value, String> {
@@ -158,6 +159,7 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     let has_formula = controls.iter().any(|id| id.ctrl_id_hex == "0x25666D75");
     let has_page_number = controls.iter().any(|id| id.ctrl_id_hex == "0x70676E70");
     let has_hyperlink = controls.iter().any(|id| id.ctrl_id_hex == "0x25686C6B");
+    let has_header_footer = controls.iter().any(|id| matches!(id.ctrl_id_hex.as_str(), "0x68656164" | "0x666F6F74"));
     let link = if has_hyperlink {
         if !image_audit || controls.iter().any(|id| !matches!(id.ctrl_id_hex.as_str(), "0x73656364" | "0x636F6C64" | "0x25686C6B")) {
             return Ok(json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":[{"code":"HYPERLINK_AUDIT_REQUIRED"}],"warningCount":1,"error":"Hyperlink requires independent verification and supported controls"}));
@@ -167,7 +169,7 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
             _ => return Ok(json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":[{"code":"HYPERLINK_UNSUPPORTED"}],"warningCount":1,"error":"Hyperlink structure or options are not supported"})),
         }
     } else { None };
-    if controls.iter().any(|id| !is_supported_control_for_review(&id.ctrl_id_hex)) || ((has_click || has_formula || has_page_number) && !image_audit) {
+    if controls.iter().any(|id| !is_supported_control_for_review(&id.ctrl_id_hex)) || ((has_click || has_formula || has_page_number || has_header_footer) && !image_audit) {
         return Ok(json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":[{"code":"UNVERIFIED_SOURCE_CONTROL"}],"warningCount":1,"error":"Source control has no independent preservation check"}));
     }
     let result = convert_hwp5(&data, &ConvertHwp5Options::default()).map_err(|e| e.to_string())?;
@@ -211,6 +213,7 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     let bytes = table_placement_patch::patch_archive(&data, &bytes)?;
     let bytes = column_patch::patch_archive(&data, &bytes)?;
     let bytes = section_presentation::patch_archive(&data, &bytes)?;
+    let bytes = if has_header_footer { header_footer::patch_archive(&data, &bytes)? } else { bytes };
     if bytes.len() as u64 > MAX_BYTES || !bytes.starts_with(b"PK\x03\x04") {
         return Err("Invalid HWPX output".into());
     }
@@ -240,6 +243,7 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     if pending_formula { audits.push("formula"); }
     if has_page_number { audits.push("page_number"); }
     if has_hyperlink { audits.push("hyperlink"); }
+    if has_header_footer { audits.push("header_footer"); }
     if transient_cells > 0 { audits.push("cell_state"); }
     Ok(if !audits.is_empty() {
         json!({"status":"PENDING_AUDIT","engine":"HwpForge Rust","version":"0.16.11","audits":audits,"warnings":warnings,"warningCount":remaining_warnings.len()+usize::from(transient_cells>0),"transientCellCount":transient_cells,"outputSha256":hash,"nativeHyphenMappingUnverified":hyphen_inferred})

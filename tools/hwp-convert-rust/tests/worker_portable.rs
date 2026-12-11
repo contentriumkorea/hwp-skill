@@ -70,6 +70,47 @@ fn clean_fixture(cell_flags: u16) -> Vec<u8> {
     clean_fixture_with_margins(cell_flags, None)
 }
 
+fn fixture_with_header() -> Vec<u8> {
+    fn record(tag:u32,level:u32,payload:&[u8])->Vec<u8>{assert!(payload.len()<0xfff);let mut x=(tag|(level<<10)|((payload.len() as u32)<<20)).to_le_bytes().to_vec();x.extend_from_slice(payload);x}
+    let mut c=cfb::CompoundFile::open(Cursor::new(clean_fixture(0))).unwrap();
+    let mut original=Vec::new();c.open_stream("/BodyText/Section0").unwrap().read_to_end(&mut original).unwrap();
+    let mut body=Vec::new();let mut at=0usize;let mut root=0usize;let mut inserted=false;
+    while at<original.len(){
+        let word=u32::from_le_bytes(original[at..at+4].try_into().unwrap());let tag=word&0x3ff;let level=(word>>10)&0x3ff;
+        let mut size=(word>>20) as usize;let start=at;at+=4;if size==0xfff{size=u32::from_le_bytes(original[at..at+4].try_into().unwrap()) as usize;at+=4;}
+        let end=at+size;let mut payload=original[at..end].to_vec();at=end;
+        if tag==0x42 && level==0 {root+=1;}
+        if root==1 && tag==0x42 && level==0 {
+            let count=u32::from_le_bytes(payload[..4].try_into().unwrap());payload[..4].copy_from_slice(&(count+8).to_le_bytes());
+            let mask=u32::from_le_bytes(payload[4..8].try_into().unwrap());payload[4..8].copy_from_slice(&(mask|0x10000).to_le_bytes());
+        }
+        if root==1 && tag==0x43 && level==1 {
+            assert_eq!(&payload[2..6],b"dces");assert_eq!(&payload[18..22],b"dloc");
+            let mut marker=[0u8;16];marker[0]=16;marker[2..6].copy_from_slice(b"daeh");marker[14]=16;payload.splice(32..32,marker);
+        }
+        if root==1 && (tag==0x42 && level==0 || tag==0x43 && level==1) {body.extend(record(tag,level,&payload));}else{body.extend_from_slice(&original[start..end]);}
+        if root==1 && tag==0x47 && level==1 && payload.starts_with(b"dloc") {
+            let mut ctrl=[0u8;12];ctrl[..4].copy_from_slice(b"daeh");ctrl[8]=3;body.extend(record(0x47,1,&ctrl));
+            let mut list=[0u8;34];list[0]=1;list[8..12].copy_from_slice(&42520u32.to_le_bytes());list[12..16].copy_from_slice(&4252u32.to_le_bytes());body.extend(record(0x48,2,&list));
+            let mut para=[0u8;24];para[..4].copy_from_slice(&0x8000_0007u32.to_le_bytes());para[12]=1;body.extend(record(0x42,2,&para));
+            let text:Vec<u8>="Header\r".encode_utf16().flat_map(u16::to_le_bytes).collect();body.extend(record(0x43,3,&text));body.extend(record(0x44,3,&[0u8;8]));inserted=true;
+        }
+    }
+    assert!(inserted);c.remove_stream("/BodyText/Section0").unwrap();c.create_stream("/BodyText/Section0").unwrap().write_all(&body).unwrap();c.into_inner().into_inner()
+}
+
+#[test]
+fn native_worker_requires_header_footer_audit_and_preserves_geometry() {
+    let input=fixture_with_header();let before=Sha256::digest(&input);
+    let w=Workspace::new();let (result,report)=run_worker(&w,&input);
+    assert!(!result.status.success());assert_eq!(report["status"],"BLOCKED");assert!(!w.path("결과.hwpx").exists());
+    let w=Workspace::new();let (result,report)=run_worker_mode(&w,&input,true);
+    assert!(result.status.success(),"{report}");assert_eq!(report["status"],"PENDING_AUDIT");assert_eq!(report["audits"],serde_json::json!(["header_footer"]));
+    let output=fs::read(w.path("결과.hwpx")).unwrap();let mut z=zip::ZipArchive::new(Cursor::new(&output)).unwrap();let mut section=String::new();z.by_name("Contents/section0.xml").unwrap().read_to_string(&mut section).unwrap();
+    assert!(section.contains("<hp:header"));assert!(section.contains("textWidth=\"42520\""));assert!(section.contains("textHeight=\"4252\""));
+    assert_eq!(Sha256::digest(fs::read(w.path("입력.hwp")).unwrap()),before);
+}
+
 fn fixture_with_auto_spacing(flags: u32) -> Vec<u8> {
     with_auto_spacing(clean_fixture(0), flags)
 }

@@ -10,7 +10,7 @@ function Test-HwpConversionTextEqual {
 }
 
 function Assert-HwpInputRecordSubset {
-    param($Records,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[switch]$AuditedColumns)
+    param($Records,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[switch]$AuditedColumns,[switch]$AuditedHeaderFooter)
     foreach($record in $Records){
         $allowed=@(0x42,0x43,0x44,0x45,0x47,0x48,0x49,0x4A,0x4B,0x4D)
         if($AuditedImages){$allowed+=@(0x4C,0x55)}
@@ -24,6 +24,7 @@ function Assert-HwpInputRecordSubset {
             if($AuditedFormulaFields){$allowedIds+='umf%'}
             if($AuditedPageNumber){$allowedIds+='pngp'}
             if($AuditedHyperlinks){$allowedIds+='klh%'}
+            if($AuditedHeaderFooter){$allowedIds+=@('daeh','toof')}
             if($id -cnotin $allowedIds){throw 'Source control needs independent correspondence before conversion.'}
             if($id -ceq 'dloc' -and -not $AuditedColumns -and (([BitConverter]::ToUInt16($record.payload,4) -shr 2) -band 0xFF) -ne 1){throw 'Multi-column source conversion is not independently verified.'}
             if($id -ceq 'dces' -and [BitConverter]::ToUInt32($record.payload,4) -ne 0){throw 'Advanced source section flags are not independently verified.'}
@@ -32,7 +33,7 @@ function Assert-HwpInputRecordSubset {
 }
 
 function Assert-HwpInputStructure {
-    param([string]$Path,$Source,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[hashtable]$AuditedSectionPresentations,[hashtable]$AuditedColumns)
+    param([string]$Path,$Source,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[switch]$AuditedHeaderFooter,[hashtable]$AuditedSectionPresentations,[hashtable]$AuditedColumns)
     $session=[Contentrium.HwpSkill.CompoundFileReader]::Open($Path)
     try{
         foreach($section in $Source.Sections){
@@ -45,7 +46,7 @@ function Assert-HwpInputStructure {
                 $records=@(for($i=0;$i -lt $records.Count;$i++){if($i -ne $indexes[0]){$records[$i]}})
             }
             $columnAudited=$null -ne $AuditedColumns -and $AuditedColumns.ContainsKey([string]$section.name) -and $AuditedColumns[[string]$section.name]
-            Assert-HwpInputRecordSubset $records -AuditedImages:$AuditedImages -AuditedClickFields:$AuditedClickFields -AuditedFormulaFields:$AuditedFormulaFields -AuditedPageNumber:$AuditedPageNumber -AuditedHyperlinks:$AuditedHyperlinks -AuditedColumns:$columnAudited
+            Assert-HwpInputRecordSubset $records -AuditedImages:$AuditedImages -AuditedClickFields:$AuditedClickFields -AuditedFormulaFields:$AuditedFormulaFields -AuditedPageNumber:$AuditedPageNumber -AuditedHyperlinks:$AuditedHyperlinks -AuditedColumns:$columnAudited -AuditedHeaderFooter:$AuditedHeaderFooter
         }
     }finally{$session.Dispose()}
 }
@@ -457,7 +458,7 @@ function Invoke-HwpInputWorker {
         $pending=$false
         if($null -ne $native -and $r.status -ceq 'PENDING_AUDIT' -and $r.engine -ceq 'HwpForge Rust' -and $null -ne $r.PSObject.Properties['warningCount'] -and $null -ne $r.PSObject.Properties['audits']){
             $audits=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$valid=$true
-            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','click','formula','page_number','hyperlink','cell_state') -or -not $audits.Add([string]$name)){$valid=$false}}
+            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','click','formula','page_number','hyperlink','cell_state','header_footer') -or -not $audits.Add([string]$name)){$valid=$false}}
             $expected=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             if($audits.Contains('image')){$null=$expected.Add('image.geometry.audit_pending: picture source correspondence and rendering require independent verification')}
             if($audits.Contains('formula')){$null=$expected.Add('field.formula.audit_pending: formula field output requires independent preservation verification')}
@@ -582,12 +583,19 @@ function Invoke-HwpToHwpx {
             if($linkCount -lt 1 -or $linkCount -gt 1024){throw 'Independent hyperlink audit did not verify the links.'}
             $hyperlinkAudited=$true
         }
+        $headerFooterAudited=$false
+        if($worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'header_footer'){
+            Import-Module (Join-Path $PSScriptRoot 'HwpHeaderFooterAudit.psm1') -ErrorAction Stop
+            $count=Assert-HwpHeaderFooterConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
+            if($count -lt 1 -or $count -gt 1024){throw 'Independent header/footer audit did not verify the controls.'}
+            $headerFooterAudited=$true
+        }
         Import-Module (Join-Path $PSScriptRoot 'HwpSectionPresentationAudit.psm1') -ErrorAction Stop
         $sectionPresentations=Assert-HwpSectionPresentationConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
         Import-Module (Join-Path $PSScriptRoot 'HwpColumnAudit.psm1') -ErrorAction Stop
         $columns=Assert-HwpColumnConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
         $null=Assert-HwpInputConversionContent -Source $source.Data -Actual $actual -AuditedImages:$imageAudited
-        Assert-HwpInputStructure $snapshot $source.Data -AuditedImages:$imageAudited -AuditedClickFields:$clickAudited -AuditedFormulaFields:$formulaAudited -AuditedPageNumber:$pageNumberAudited -AuditedHyperlinks:$hyperlinkAudited -AuditedSectionPresentations $sectionPresentations -AuditedColumns $columns
+        Assert-HwpInputStructure $snapshot $source.Data -AuditedImages:$imageAudited -AuditedClickFields:$clickAudited -AuditedFormulaFields:$formulaAudited -AuditedPageNumber:$pageNumberAudited -AuditedHyperlinks:$hyperlinkAudited -AuditedHeaderFooter:$headerFooterAudited -AuditedSectionPresentations $sectionPresentations -AuditedColumns $columns
         $smallMarginOverflows=Assert-HwpConvertedTableBounds $candidate
         if((Get-HwpSha256 $kind.Path) -cne $sourceHash -or (Get-HwpSha256 $snapshot) -cne $sourceHash){throw 'HWP source changed during conversion.'}
         Assert-HwpConversionPath $output

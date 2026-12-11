@@ -13,6 +13,7 @@ $workerManifest=Join-Path $vendor 'manifest.json'
 $workerVersion=if(Test-Path -LiteralPath $workerManifest){[version](Get-Content -LiteralPath $workerManifest -Raw | ConvertFrom-Json).version}else{[version]'0.0.0'}
 $cellStateSupported=$workerVersion -ge [version]'0.2.0'
 $autoSpacingSupported=$workerVersion -ge [version]'0.3.0'
+$headerFooterSupported=$workerVersion -ge [version]'0.4.0'
 $imageFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/images/real_crop_vs_original_two_objects.hwp'
 $imageFixtureDirectory=Split-Path -Parent $imageFixture
 $underlineFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/user_samples/sample-char-underline-variants.hwp'
@@ -36,6 +37,58 @@ function New-RustTestCleanHwp([string]$Path) {
         [Array]::Copy([BitConverter]::GetBytes([uint32]0),0,$header,36,4)
         Write-ConversionCompoundFile -Path $Path -RootStreams @{FileHeader=$header;DocInfo=$doc} -BodyStreams @{Section0=$clean}
     } finally {$inputReader.Dispose()}
+}
+
+function Write-RustFixtureRecord([IO.Stream]$Stream,[int]$Tag,[int]$Level,[byte[]]$Payload){
+    $n=$Payload.Length;$word=[uint32]($Tag -bor ($Level -shl 10) -bor ([Math]::Min($n,4095) -shl 20));$bytes=[BitConverter]::GetBytes($word);$Stream.Write($bytes,0,4)
+    if($n -ge 4095){$bytes=[BitConverter]::GetBytes([uint32]$n);$Stream.Write($bytes,0,4)}
+    $Stream.Write($Payload,0,$n)
+}
+function New-RustHeaderFooterHwp([string]$Path){
+    $clean=Join-Path $TestDrive ('header-clean-'+[guid]::NewGuid().ToString('N')+'.hwp');New-RustTestCleanHwp $clean
+    $reader=[Contentrium.HwpSkill.CompoundFileReader]::Open($clean)
+    try{$header=$reader.ReadStream('','FileHeader',1MB);$doc=$reader.ReadStream('','DocInfo',1MB);$body=$reader.ReadStream('BodyText','Section0',1MB)}finally{$reader.Dispose()}
+    $out=[IO.MemoryStream]::new();$root=0;$inserted=$false
+    try{
+        foreach($r in (Get-HwpPortableRecords $body)){
+            $payload=[byte[]]$r.payload.Clone()
+            if($r.tagId -eq 0x42 -and $r.level -eq 0){$root++}
+            if($root -eq 1 -and $r.tagId -eq 0x42 -and $r.level -eq 0){
+                [Array]::Copy([BitConverter]::GetBytes([uint32]([BitConverter]::ToUInt32($payload,0)+8)),0,$payload,0,4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]([BitConverter]::ToUInt32($payload,4) -bor 0x10000)),0,$payload,4,4)
+            }
+            if($root -eq 1 -and $r.tagId -eq 0x43 -and $r.level -eq 1){
+                if([Text.Encoding]::ASCII.GetString($payload,2,4) -cne 'dces' -or [Text.Encoding]::ASCII.GetString($payload,18,4) -cne 'dloc'){throw 'Unexpected fixture controls'}
+                $marker=[byte[]]::new(16);$marker[0]=16;$marker[14]=16;[Array]::Copy([Text.Encoding]::ASCII.GetBytes('daeh'),0,$marker,2,4)
+                $m=[IO.MemoryStream]::new();try{$m.Write($payload,0,32);$m.Write($marker,0,16);$m.Write($payload,32,$payload.Length-32);$payload=$m.ToArray()}finally{$m.Dispose()}
+            }
+            Write-RustFixtureRecord $out $r.tagId $r.level $payload
+            if($root -eq 1 -and $r.tagId -eq 0x47 -and $r.level -eq 1 -and $payload.Length -ge 4 -and [Text.Encoding]::ASCII.GetString($payload,0,4) -ceq 'dloc'){
+                $control=[byte[]]::new(12);[Array]::Copy([Text.Encoding]::ASCII.GetBytes('daeh'),0,$control,0,4);$control[8]=3;Write-RustFixtureRecord $out 0x47 1 $control
+                $list=[byte[]]::new(34);$list[0]=1;[Array]::Copy([BitConverter]::GetBytes([uint32]42520),0,$list,8,4);[Array]::Copy([BitConverter]::GetBytes([uint32]4252),0,$list,12,4);Write-RustFixtureRecord $out 0x48 2 $list
+                $para=[byte[]]::new(24);[Array]::Copy([BitConverter]::GetBytes([uint32]2147483655),0,$para,0,4);$para[12]=1;Write-RustFixtureRecord $out 0x42 2 $para
+                Write-RustFixtureRecord $out 0x43 3 ([Text.Encoding]::Unicode.GetBytes("Header`r"));Write-RustFixtureRecord $out 0x44 3 ([byte[]]::new(8));$inserted=$true
+            }
+        }
+        if(-not $inserted){throw 'Missing fixture header anchor'}
+        Write-ConversionCompoundFile -Path $Path -RootStreams @{FileHeader=$header;DocInfo=$doc} -BodyStreams @{Section0=$out.ToArray()}
+    }finally{$out.Dispose()}
+}
+
+Describe 'Header footer conversion' {
+    It 'preserves an audited header and geometry without changing the source' -Skip:(-not $nativeAvailable -or -not $headerFooterSupported) {
+        $input=Join-Path $TestDrive 'header.hwp';$output=Join-Path $TestDrive 'header.hwpx';New-RustHeaderFooterHwp $input
+        $before=(Get-FileHash -LiteralPath $input).Hash
+        $raw=(& $shell -NoProfile -NonInteractive -File $cli convert-hwpx -LiteralPath $input -OutputPath $output) -join "`n"
+        if($LASTEXITCODE -ne 0){throw ('Header conversion failed: '+$raw)}
+        ($raw|ConvertFrom-Json).status | Should Be 'PASS_WITH_WARNINGS'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip=[IO.Compression.ZipFile]::OpenRead($output)
+        try{$stream=$zip.GetEntry('Contents/section0.xml').Open();try{$rd=[IO.StreamReader]::new($stream);[xml]$xml=$rd.ReadToEnd()}finally{$stream.Dispose()}}finally{$zip.Dispose()}
+        $header=$xml.SelectSingleNode('//*[local-name()="header"]');$header.GetAttribute('applyPageType') | Should Be 'BOTH'
+        $list=$header.SelectSingleNode('./*[local-name()="subList"]');$list.GetAttribute('textWidth') | Should Be '42520';$list.GetAttribute('textHeight') | Should Be '4252'
+        (Get-FileHash -LiteralPath $input).Hash | Should Be $before
+    }
 }
 
 Describe 'Paragraph word-wrap conversion' {
