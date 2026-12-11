@@ -87,6 +87,22 @@ Describe 'Header footer conversion' {
         try{$stream=$zip.GetEntry('Contents/section0.xml').Open();try{$rd=[IO.StreamReader]::new($stream);[xml]$xml=$rd.ReadToEnd()}finally{$stream.Dispose()}}finally{$zip.Dispose()}
         $header=$xml.SelectSingleNode('//*[local-name()="header"]');$header.GetAttribute('applyPageType') | Should Be 'BOTH'
         $list=$header.SelectSingleNode('./*[local-name()="subList"]');$list.GetAttribute('textWidth') | Should Be '42520';$list.GetAttribute('textHeight') | Should Be '4252'
+        $outputBefore=(Get-FileHash -LiteralPath $output).Hash
+        Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpInspect.psm1') -Force
+        $inspection=Get-HwpInspection -LiteralPath $output
+        $paragraph=@($inspection.Paragraphs|Select-Object -Skip 2|Where-Object {$_.text.Length -gt 0 -and @($_.charShapeRuns).Count -eq 1 -and $null -ne $_.charShapeRuns[0].address}|Select-Object -First 1)
+        $paragraph.Count | Should Be 1
+        $run=$paragraph[0].charShapeRuns[0];$replacement=[string]$run.text+' [edit check]'
+        $plan=@{version='2.0';operations=@(@{type='replace-run-text';address=$run.address;expectedText=$run.text;text=$replacement})}
+        $planPath=Join-Path $TestDrive 'header-edit.json';[IO.File]::WriteAllText($planPath,($plan|ConvertTo-Json -Depth 50),[Text.UTF8Encoding]::new($false))
+        $edited=Join-Path $TestDrive 'header-edited.hwpx';$editRaw=(& $shell -NoProfile -NonInteractive -File $cli edit-hwpx -LiteralPath $output -PlanPath $planPath -OutputPath $edited) -join "`n"
+        if($LASTEXITCODE -ne 0){throw ('Converted document edit failed: '+$editRaw)}
+        $editInspection=Get-HwpInspection -LiteralPath $edited
+        @($editInspection.Paragraphs|Where-Object {[string]::Equals([string]$_.text,$replacement,[StringComparison]::Ordinal)}).Count | Should Be 1
+        Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpHeaderFooterAudit.psm1') -Force
+        $sourceInspection=(Get-HwpPortableInspection -LiteralPath $input).Data
+        Assert-HwpHeaderFooterConversionForAudit -SourcePath $input -Source $sourceInspection -CandidatePath $edited | Should Be 1
+        (Get-FileHash -LiteralPath $output).Hash | Should Be $outputBefore
         (Get-FileHash -LiteralPath $input).Hash | Should Be $before
     }
 }
