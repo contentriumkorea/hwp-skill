@@ -4,6 +4,9 @@ use flate2::read::DeflateDecoder;
 use quick_xml::{events::Event, Reader, XmlVersion};
 use std::io::{Cursor, Read};
 
+#[path = "auto_spacing.rs"]
+pub(crate) mod auto_spacing;
+
 const LIMIT: usize = 128 * 1024 * 1024;
 
 fn read_bounded(mut source: impl Read, limit: usize) -> Result<Vec<u8>, String> {
@@ -265,6 +268,7 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), Str
             .map_err(|_| "Missing HWPX header")?,
         LIMIT,
     )?;
+    auto_spacing::verify(&docinfo, &target_header)?;
     let paragraph_styles = crate::paragraph_audit::Styles::parse(&docinfo, &target_header)?;
     let wrap_styles = crate::wrap_audit::Styles::parse(&docinfo, &target_header)?;
     let spacing_styles = crate::spacing_audit::Styles::parse(&docinfo, &target_header)?;

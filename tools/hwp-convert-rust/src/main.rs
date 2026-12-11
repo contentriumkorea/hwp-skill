@@ -171,8 +171,12 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
         return Ok(json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":[{"code":"UNVERIFIED_SOURCE_CONTROL"}],"warningCount":1,"error":"Source control has no independent preservation check"}));
     }
     let result = convert_hwp5(&data, &ConvertHwp5Options::default()).map_err(|e| e.to_string())?;
-    let mut warnings: Vec<Value> = result
-        .warnings
+    let is_repairable_spacing = |warning: &ConvertOpsWarning| matches!(warning,
+        ConvertOpsWarning::Convert(ConvertWarning::Hwp5(Hwp5Warning::ProjectionFallback { subject: "style.para_shape.auto_spacing", .. }))
+    );
+    let needs_spacing_repair = result.warnings.iter().any(is_repairable_spacing);
+    let remaining_warnings: Vec<_> = result.warnings.iter().filter(|w| !is_repairable_spacing(w)).cloned().collect();
+    let mut warnings: Vec<Value> = remaining_warnings
         .iter()
         .take(32)
         .map(|w| {
@@ -180,8 +184,8 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
             json!({"code": parts.code, "message": parts.message, "location": parts.location})
         })
         .collect();
-    let audit = audit_warnings(image_audit, &result.warnings);
-    if (!result.warnings.is_empty() && audit.is_none()) || (has_formula && !audit.is_some_and(|(_, formula)| formula)) {
+    let audit = audit_warnings(image_audit, &remaining_warnings);
+    if (!remaining_warnings.is_empty() && audit.is_none()) || (has_formula && !audit.is_some_and(|(_, formula)| formula)) {
         // Count structurally parseable formula headers without exposing command
         // contents. This does not turn a warning into a successful conversion.
         let formula_headers = if result
@@ -199,10 +203,11 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
             None
         };
         return Ok(
-            json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":warnings,"warningCount":result.warnings.len(),"reasonCodes":blocked_reason_codes(&result.warnings),"formulaHeaders":formula_headers.map(|(parsed, rejected)| json!({"parsed":parsed,"rejected":rejected})),"error":"Conversion reported unsupported or changed content"}),
+            json!({"status":"BLOCKED","engine":"HwpForge Rust","version":"0.16.11","warnings":warnings,"warningCount":remaining_warnings.len(),"reasonCodes":blocked_reason_codes(&remaining_warnings),"formulaHeaders":formula_headers.map(|(parsed, rejected)| json!({"parsed":parsed,"rejected":rejected})),"error":"Conversion reported unsupported or changed content"}),
         );
     }
     let bytes = if let Some(ref links) = link { hyperlink_patch::patch_archive(&result.bytes, links)? } else { result.bytes };
+    let bytes = if needs_spacing_repair { text_audit::auto_spacing::patch_archive(&data, &bytes)? } else { bytes };
     let bytes = table_placement_patch::patch_archive(&data, &bytes)?;
     let bytes = column_patch::patch_archive(&data, &bytes)?;
     let bytes = section_presentation::patch_archive(&data, &bytes)?;
@@ -237,7 +242,7 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     if has_hyperlink { audits.push("hyperlink"); }
     if transient_cells > 0 { audits.push("cell_state"); }
     Ok(if !audits.is_empty() {
-        json!({"status":"PENDING_AUDIT","engine":"HwpForge Rust","version":"0.16.11","audits":audits,"warnings":warnings,"warningCount":result.warnings.len()+usize::from(transient_cells>0),"transientCellCount":transient_cells,"outputSha256":hash,"nativeHyphenMappingUnverified":hyphen_inferred})
+        json!({"status":"PENDING_AUDIT","engine":"HwpForge Rust","version":"0.16.11","audits":audits,"warnings":warnings,"warningCount":remaining_warnings.len()+usize::from(transient_cells>0),"transientCellCount":transient_cells,"outputSha256":hash,"nativeHyphenMappingUnverified":hyphen_inferred})
     } else {
         json!({"status":"PASS","engine":"HwpForge Rust","version":"0.16.11","warnings":[],"warningCount":0,"outputSha256":hash,"nativeHyphenMappingUnverified":hyphen_inferred})
     })

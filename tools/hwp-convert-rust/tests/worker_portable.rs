@@ -70,6 +70,52 @@ fn clean_fixture(cell_flags: u16) -> Vec<u8> {
     clean_fixture_with_margins(cell_flags, None)
 }
 
+fn fixture_with_auto_spacing(flags: u32) -> Vec<u8> {
+    assert_eq!(flags & !0x30, 0);
+    let input = clean_fixture(0);
+    let mut compound = cfb::CompoundFile::open(Cursor::new(input)).unwrap();
+    let mut info = Vec::new();
+    compound.open_stream("/DocInfo").unwrap().read_to_end(&mut info).unwrap();
+    let mut pos = 0usize;
+    let mut changed = 0;
+    while pos < info.len() {
+        let word = u32::from_le_bytes(info[pos..pos + 4].try_into().unwrap());
+        let tag = word & 0x3ff;
+        let mut size = (word >> 20) as usize;
+        pos += 4;
+        if size == 0xfff { size = u32::from_le_bytes(info[pos..pos + 4].try_into().unwrap()) as usize; pos += 4; }
+        if tag == 0x19 {
+            assert!(size >= 46);
+            let prior = u32::from_le_bytes(info[pos + 42..pos + 46].try_into().unwrap());
+            info[pos + 42..pos + 46].copy_from_slice(&((prior & !0x30) | flags).to_le_bytes());
+            changed += 1;
+        }
+        pos += size;
+    }
+    assert!(changed > 0);
+    compound.open_stream("/DocInfo").unwrap().write_all(&info).unwrap();
+    compound.into_inner().into_inner()
+}
+
+#[test]
+fn native_worker_preserves_automatic_spacing_without_changing_input() {
+    for flags in [0u32, 0x10, 0x20, 0x30] {
+        let workspace = Workspace::new();
+        let input = fixture_with_auto_spacing(flags);
+        let before = Sha256::digest(&input);
+        let (result, report) = run_worker(&workspace, &input);
+        assert!(result.status.success(), "flags={flags:x}: {report}");
+        assert_eq!(report["status"], "PASS");
+        let output = fs::read(workspace.path("결과.hwpx")).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+        let mut header = String::new();
+        zip.by_name("Contents/header.xml").unwrap().read_to_string(&mut header).unwrap();
+        let expected = format!("eAsianEng=\"{}\" eAsianNum=\"{}\"", u8::from(flags & 0x10 != 0), u8::from(flags & 0x20 != 0));
+        assert!(header.contains(&expected), "flags={flags:x}");
+        assert_eq!(Sha256::digest(fs::read(workspace.path("입력.hwp")).unwrap()), before);
+    }
+}
+
 fn clean_fixture_with_margins(cell_flags: u16, margins: Option<[u16; 4]>) -> Vec<u8> {
     clean_fixture_with_options(cell_flags, margins, None, None)
 }

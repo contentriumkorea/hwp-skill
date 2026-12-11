@@ -10,7 +10,9 @@ elseif([Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.Inter
 $binary=if($platform){Join-Path $vendor ($platform+'/'+$workerName)}else{''}
 $nativeAvailable=$platform -ceq 'windows-x64' -or ($platform -and (Test-Path -LiteralPath $binary -PathType Leaf))
 $workerManifest=Join-Path $vendor 'manifest.json'
-$cellStateSupported=(Test-Path -LiteralPath $workerManifest) -and ((Get-Content -LiteralPath $workerManifest -Raw | ConvertFrom-Json).version -ceq '0.2.0')
+$workerVersion=if(Test-Path -LiteralPath $workerManifest){[version](Get-Content -LiteralPath $workerManifest -Raw | ConvertFrom-Json).version}else{[version]'0.0.0'}
+$cellStateSupported=$workerVersion -ge [version]'0.2.0'
+$autoSpacingSupported=$workerVersion -ge [version]'0.3.0'
 $imageFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/images/real_crop_vs_original_two_objects.hwp'
 $imageFixtureDirectory=Split-Path -Parent $imageFixture
 $underlineFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/user_samples/sample-char-underline-variants.hwp'
@@ -64,6 +66,35 @@ Describe 'Paragraph word-wrap conversion' {
             $modes.Count | Should Be 1
             $modes[0] | Should Be $Name
         }
+        (Get-FileHash -LiteralPath $input).Hash | Should Be $before
+    }
+}
+Describe 'Paragraph automatic spacing conversion' {
+    It 'preserves both automatic spacing flags through the full skill <Flags>' -TestCases @(@{Flags=0},@{Flags=16},@{Flags=32},@{Flags=48}) -Skip:(-not $nativeAvailable -or -not $autoSpacingSupported) {
+        param($Flags)
+        $clean=Join-Path $TestDrive ('autospacing-clean-'+$Flags+'.hwp'); New-RustTestCleanHwp $clean
+        $reader=[Contentrium.HwpSkill.CompoundFileReader]::Open($clean)
+        try{$header=$reader.ReadStream('','FileHeader',1MB);$doc=$reader.ReadStream('','DocInfo',1MB);$body=$reader.ReadStream('BodyText','Section0',1MB)}finally{$reader.Dispose()}
+        $shapes=@(Get-HwpPortableRecords $doc|Where-Object tagId -eq 0x19)
+        if($shapes.Count -eq 0){throw 'Missing HWP paragraph styles'}
+        foreach($shape in $shapes){
+            if($shape.size -lt 46){throw 'Fixture paragraph style is too short'}
+            $offset=[int]$shape.offset+4;if((([BitConverter]::ToUInt32($doc,[int]$shape.offset) -shr 20) -band 0xfff) -eq 0xfff){$offset+=4}
+            $old=[BitConverter]::ToUInt32($doc,$offset+42);$new=($old -band [uint32]4294967247) -bor [uint32]$Flags
+            [Array]::Copy([BitConverter]::GetBytes([uint32]$new),0,$doc,$offset+42,4)
+        }
+        $input=Join-Path $TestDrive ('autospacing-'+$Flags+'.hwp');$output=Join-Path $TestDrive ('autospacing-'+$Flags+'.hwpx')
+        Write-ConversionCompoundFile -Path $input -RootStreams @{FileHeader=$header;DocInfo=$doc} -BodyStreams @{Section0=$body}
+        $before=(Get-FileHash -LiteralPath $input).Hash
+        $raw=(& $shell -NoProfile -NonInteractive -File $cli convert-hwpx -LiteralPath $input -OutputPath $output) -join "`n"
+        if($LASTEXITCODE -ne 0){throw ('Automatic spacing conversion failed: '+$raw)}
+        ($raw|ConvertFrom-Json).status | Should Be 'PASS_WITH_WARNINGS'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip=[IO.Compression.ZipFile]::OpenRead($output)
+        try{$stream=$zip.GetEntry('Contents/header.xml').Open();try{$rd=[IO.StreamReader]::new($stream);[xml]$xml=$rd.ReadToEnd()}finally{$stream.Dispose()}}finally{$zip.Dispose()}
+        $nodes=@($xml.SelectNodes('//*[local-name()="paraPr"]/*[local-name()="autoSpacing"]'))
+        $nodes.Count | Should Be $shapes.Count
+        foreach($node in $nodes){$node.GetAttribute('eAsianEng') | Should Be ([string][int](($Flags -band 16) -ne 0));$node.GetAttribute('eAsianNum') | Should Be ([string][int](($Flags -band 32) -ne 0))}
         (Get-FileHash -LiteralPath $input).Hash | Should Be $before
     }
 }
