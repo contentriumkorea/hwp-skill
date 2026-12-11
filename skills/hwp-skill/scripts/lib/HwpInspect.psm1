@@ -384,6 +384,9 @@ function Get-HwpxTextToken {
         switch ($Node.LocalName) {
             'lineBreak' {$value="`n"}
             'tab' {$value="`t"}
+            'nbSpace' {$value=' '}
+            'fwSpace' {$value=' '}
+            'hypen' {$value='-'}
             default {return $null}
         }
         # Also read older generated files where separators were siblings of t.
@@ -415,7 +418,7 @@ function Get-HwpxInlineText {
     $text=[Text.StringBuilder]::new()
     # XPath unions are in DOM order. Consume leaf text/CDATA once, never a t's
     # InnerText followed by its descendants (which duplicates/reorders content).
-    foreach ($node in $Root.SelectNodes(".//text() | .//*[local-name()='lineBreak' or local-name()='tab']")) {
+    foreach ($node in $Root.SelectNodes(".//text() | .//*[local-name()='lineBreak' or local-name()='tab' or local-name()='nbSpace' or local-name()='fwSpace' or local-name()='hypen']")) {
         $token=Get-HwpxTextToken -Node $node -Paragraph $Paragraph
         if ($null -ne $token) {$null=$text.Append($token)}
     }
@@ -1132,7 +1135,7 @@ function Get-HwpxSectionData {
 
     $activeFields = [Collections.Generic.List[object]]::new()
     $fieldNodes = @($Document.SelectNodes(
-        "//text() | //*[local-name()='fieldBegin' or local-name()='fieldEnd' or local-name()='lineBreak' or local-name()='tab']"
+        "//text() | //*[local-name()='fieldBegin' or local-name()='fieldEnd' or local-name()='lineBreak' or local-name()='tab' or local-name()='nbSpace' or local-name()='fwSpace' or local-name()='hypen']"
     ))
     foreach ($node in $fieldNodes) {
         if ($node.LocalName -eq 'fieldBegin') {

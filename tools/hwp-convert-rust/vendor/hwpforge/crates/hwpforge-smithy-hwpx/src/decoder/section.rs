@@ -1,0 +1,5560 @@
+//! Parses `Contents/section*.xml` into Core paragraphs and page settings.
+//!
+//! Converts XML schema types (`HxParagraph`, `HxRun`, `HxText`, `HxTable`,
+//! `HxPic`) into Core types (`Paragraph`, `Run`, `RunContent`, `Table`, `Image`).
+
+use std::collections::HashMap;
+
+use hwpforge_core::caption::{Caption, CaptionSide};
+use hwpforge_core::column::{ColumnDef, ColumnLayoutMode, ColumnLine, ColumnSettings, ColumnType};
+use hwpforge_core::control::{Control, DutmalAlign, DutmalPosition};
+use hwpforge_core::image::{Image, ImageFormat};
+use hwpforge_core::paragraph::Paragraph;
+use hwpforge_core::placement::{ObjectPlacement, ObjectRelativeTo, ObjectTextFlow, ObjectTextWrap};
+use hwpforge_core::run::{Run, RunContent};
+use hwpforge_core::section::{HeaderFooter, PageNumber};
+use hwpforge_core::table::{
+    Table, TableCell, TableLayoutCache, TableMargin, TablePageBreak, TableRow, TableVerticalAlign,
+};
+use hwpforge_core::PageSettings;
+use hwpforge_foundation::{
+    ApplyPageType, BorderLineType, CharShapeIndex, Color, HwpUnit, PageNumberPosition,
+    ParaShapeIndex, StyleIndex, TextDirection,
+};
+
+use crate::color::parse_hex_color_raw;
+use crate::decoder::{xml_error_detail, xml_from_str};
+use crate::error::{HwpxError, HwpxResult};
+use crate::schema::section::{
+    legacy_child_order, HxCaption, HxChart, HxCompose, HxCtrl, HxDutmal, HxEquation, HxFieldBegin,
+    HxFootNote, HxHeaderFooter, HxPageNum, HxParagraph, HxPic, HxRun, HxRunChildKind, HxSection,
+    HxSubList, HxTable, HxTableCell, HxTableRow,
+};
+
+/// Maximum nesting depth for tables-within-tables.
+///
+/// Prevents stack overflow from maliciously crafted HWPX files with
+/// deeply nested table structures. 32 levels is far beyond any
+/// legitimate document.
+pub(crate) const MAX_NESTING_DEPTH: usize = 32;
+
+fn decode_table_page_break(value: &str) -> HwpxResult<TablePageBreak> {
+    match value {
+        "" | "CELL" => Ok(TablePageBreak::Cell),
+        "TABLE" => Ok(TablePageBreak::Table),
+        "NONE" => Ok(TablePageBreak::None),
+        other => Err(HwpxError::InvalidStructure {
+            detail: format!("unsupported table pageBreak value: {other}"),
+        }),
+    }
+}
+
+fn decode_table_vertical_align(value: &str) -> HwpxResult<Option<TableVerticalAlign>> {
+    match value {
+        "" => Ok(None),
+        "TOP" => Ok(Some(TableVerticalAlign::Top)),
+        "CENTER" => Ok(Some(TableVerticalAlign::Center)),
+        "BOTTOM" => Ok(Some(TableVerticalAlign::Bottom)),
+        other => Err(HwpxError::InvalidStructure {
+            detail: format!("unsupported table cell vertAlign value: {other}"),
+        }),
+    }
+}
+
+fn decode_table_margin(
+    margin: Option<&crate::schema::section::HxTableMargin>,
+) -> HwpxResult<Option<TableMargin>> {
+    let Some(margin) = margin else {
+        return Ok(None);
+    };
+
+    Ok(Some(TableMargin {
+        left: HwpUnit::new(margin.left).map_err(|_| HwpxError::InvalidStructure {
+            detail: format!("invalid table margin left: {}", margin.left),
+        })?,
+        right: HwpUnit::new(margin.right).map_err(|_| HwpxError::InvalidStructure {
+            detail: format!("invalid table margin right: {}", margin.right),
+        })?,
+        top: HwpUnit::new(margin.top).map_err(|_| HwpxError::InvalidStructure {
+            detail: format!("invalid table margin top: {}", margin.top),
+        })?,
+        bottom: HwpUnit::new(margin.bottom).map_err(|_| HwpxError::InvalidStructure {
+            detail: format!("invalid table margin bottom: {}", margin.bottom),
+        })?,
+    }))
+}
+
+fn decode_optional_hwp_unit(value: i32, field_name: &str) -> HwpxResult<Option<HwpUnit>> {
+    if value <= 0 {
+        return Ok(None);
+    }
+
+    HwpUnit::new(value).map(Some).map_err(|_| HwpxError::InvalidStructure {
+        detail: format!("invalid {field_name}: {value}"),
+    })
+}
+
+/// Result of parsing a section XML file.
+#[derive(Debug)]
+pub struct SectionParseResult {
+    /// Paragraphs extracted from the section.
+    pub paragraphs: Vec<Paragraph>,
+    /// Page settings extracted from `<hp:secPr>`, if present.
+    pub page_settings: Option<PageSettings>,
+    /// Headers extracted from `<hp:ctrl><hp:header>`, in wire order.
+    ///
+    /// W5-α (Codex C1): HWPX 는 `applyPageType`(BOTH/ODD/EVEN) 별로 복수의
+    /// `<hp:header>` 를 허용한다 — 단수 first-wins 는 무음 데이터 손실이었다.
+    pub headers: Vec<HeaderFooter>,
+    /// Footers extracted from `<hp:ctrl><hp:footer>`, in wire order.
+    /// See `headers` for the cardinality rationale.
+    pub footers: Vec<HeaderFooter>,
+    /// Page number extracted from `<hp:ctrl><hp:pageNum>`, if present.
+    pub page_number: Option<PageNumber>,
+    /// Multi-column settings extracted from `<hp:ctrl><hp:colPr>`, if present.
+    /// `None` means single-column (default).
+    pub column_settings: Option<ColumnSettings>,
+    /// Visibility flags extracted from `<hp:visibility>`, if present.
+    pub visibility: Option<hwpforge_core::section::Visibility>,
+    /// Line number settings extracted from `<hp:lineNumberShape>`, if present.
+    pub line_number_shape: Option<hwpforge_core::section::LineNumberShape>,
+    /// Page border fill entries extracted from `<hp:pageBorderFill>`, if present.
+    pub page_border_fills: Option<Vec<hwpforge_core::section::PageBorderFillEntry>>,
+    /// Master pages extracted from `<masterPage>`, if present.
+    pub master_pages: Option<Vec<hwpforge_core::section::MasterPage>>,
+    /// Text writing direction extracted from `<hp:secPr textDirection="...">`.
+    pub text_direction: TextDirection,
+    /// Starting numbers extracted from `<hp:startNum>` in secPr.
+    pub begin_num: Option<hwpforge_core::section::BeginNum>,
+    /// 디코드 중 표면화된 비치명 경고 (W5-α M4 — 미지 enum 폴백 등).
+    pub warnings: Vec<super::DecodeWarning>,
+}
+
+/// Parses a section XML string into paragraphs and optional page settings.
+///
+/// `section_index` is used only for error messages (e.g. `"Contents/section0.xml"`).
+/// `chart_xmls` maps chart file paths (e.g. `"Chart/chart1.xml"`) to their OOXML content.
+pub fn parse_section(
+    xml: &str,
+    section_index: usize,
+    chart_xmls: &HashMap<String, String>,
+) -> HwpxResult<SectionParseResult> {
+    let file_hint = format!("Contents/section{section_index}.xml");
+    let xml = crate::wire_xml::preserve_ws_only_text(xml);
+    let section: HxSection = xml_from_str(&xml)
+        .map_err(|e| HwpxError::XmlParse { file: file_hint, detail: xml_error_detail(&e) })?;
+
+    let mut page_settings = None;
+    let mut headers = Vec::new();
+    let mut footers = Vec::new();
+    let mut ctx = DecodeCtx::new(section_index);
+    let mut page_number = None;
+    let mut column_settings = None;
+    let mut visibility = None;
+    let mut line_number_shape = None;
+    let mut page_border_fills = None;
+    let mut text_direction = TextDirection::Horizontal;
+    let mut begin_num = None;
+
+    let paragraphs = section
+        .paragraphs
+        .iter()
+        .enumerate()
+        .map(|(para_idx, hx_para)| {
+            ctx.enter(super::PathSeg::BodyParagraph(para_idx));
+            let result = convert_paragraph(hx_para, para_idx == 0, 0, &mut ctx);
+            ctx.leave();
+            let (mut para, ps) = result?;
+            if ps.is_some() && page_settings.is_none() {
+                page_settings = ps;
+            }
+
+            // Extract secPr sub-elements (visibility, lineNumberShape, pageBorderFill,
+            // textDirection) from the first paragraph's first run
+            if para_idx == 0 {
+                for hx_run in &hx_para.runs {
+                    if let Some(sec_pr) = &hx_run.sec_pr {
+                        if visibility.is_none() {
+                            visibility = extract_visibility(sec_pr);
+                        }
+                        if line_number_shape.is_none() {
+                            line_number_shape = extract_line_number_shape(sec_pr);
+                        }
+                        if page_border_fills.is_none() {
+                            page_border_fills = extract_page_border_fills(sec_pr);
+                        }
+                        if begin_num.is_none() {
+                            begin_num = extract_begin_num(sec_pr, &mut ctx.warnings);
+                        }
+                        warn_unsupported_note_policy(sec_pr, &mut ctx.warnings);
+                        text_direction = TextDirection::from_hwpx_str(&sec_pr.text_direction);
+                    }
+                }
+            }
+
+            // Extract header/footer/pagenum/column_settings from ctrl elements in runs
+            for hx_run in &hx_para.runs {
+                for ctrl in &hx_run.ctrls {
+                    if column_settings.is_none() {
+                        if let Some(cs) = convert_ctrl_column_settings(ctrl) {
+                            column_settings = Some(cs);
+                        }
+                    }
+                    // 다중 머리말/꼬리말 = wire 순서대로 전부 수집 (W5-α C1:
+                    // first-wins 는 ODD/EVEN 문서에서 무음 데이터 손실).
+                    ctx.enter(super::PathSeg::Header(headers.len()));
+                    let header_result = convert_ctrl_header(ctrl, &mut ctx);
+                    ctx.leave();
+                    if let Some(hf) = header_result? {
+                        headers.push(hf);
+                    }
+                    ctx.enter(super::PathSeg::Footer(footers.len()));
+                    let footer_result = convert_ctrl_footer(ctrl, &mut ctx);
+                    ctx.leave();
+                    if let Some(hf) = footer_result? {
+                        footers.push(hf);
+                    }
+                    if page_number.is_none() {
+                        if let Some(pn) = convert_ctrl_page_number(ctrl, &mut ctx.warnings) {
+                            page_number = Some(pn);
+                        }
+                    }
+                }
+
+                // Chart runs (from <hp:switch><hp:case><hp:chart>)
+                const MAX_STYLE_INDEX: u32 = 100_000;
+                if hx_run.char_pr_id_ref > MAX_STYLE_INDEX {
+                    return Err(crate::error::HwpxError::InvalidStructure {
+                        detail: format!(
+                            "charPrIDRef {} exceeds maximum allowed index {}",
+                            hx_run.char_pr_id_ref, MAX_STYLE_INDEX,
+                        ),
+                    });
+                }
+                let char_shape_id = CharShapeIndex::new(hx_run.char_pr_id_ref as usize);
+                for switch in &hx_run.switches {
+                    if let Some(case) = &switch.case {
+                        if let Some(hx_chart) = &case.chart {
+                            if let Some(run) = decode_chart(hx_chart, char_shape_id, chart_xmls)? {
+                                para.runs.push(run);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(para)
+        })
+        .collect::<HwpxResult<Vec<_>>>()?;
+
+    Ok(SectionParseResult {
+        paragraphs,
+        page_settings,
+        headers,
+        footers,
+        page_number,
+        column_settings,
+        visibility,
+        line_number_shape,
+        page_border_fills,
+        master_pages: None,
+        text_direction,
+        begin_num,
+        warnings: ctx.warnings,
+    })
+}
+
+/// 디코드 경고 sink + 현재 문단의 중첩 경로 (W1b — §1g v5 변경 5).
+///
+/// 중첩 컨테이너(셀/각주/글상자/묶음)로 들어갈 때 [`enter`]/[`leave`] 로
+/// 경로를 유지한다. 캐시 드롭 경고는 이 경로를 payload 로 갖는다.
+///
+/// [`enter`]: DecodeCtx::enter
+/// [`leave`]: DecodeCtx::leave
+pub(crate) struct DecodeCtx {
+    /// 수집된 비치명 경고 (SectionParseResult.warnings 로 흘러감).
+    pub(crate) warnings: Vec<super::DecodeWarning>,
+    path: Vec<super::PathSeg>,
+}
+
+impl DecodeCtx {
+    pub(crate) fn new(section_index: usize) -> Self {
+        Self { warnings: Vec::new(), path: vec![super::PathSeg::Section(section_index)] }
+    }
+
+    pub(crate) fn enter(&mut self, seg: super::PathSeg) {
+        self.path.push(seg);
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.path.pop();
+    }
+
+    fn cache_dropped(&mut self, reason: String) {
+        self.warnings.push(super::DecodeWarning::LayoutCacheDropped {
+            path: super::ParagraphPath(self.path.clone()),
+            reason,
+        });
+    }
+}
+
+/// 문단 전체 자식을 문서 순서로 걷어 wire→Core 좌표 맵을 구축한다 (W1b).
+///
+/// 소비폭은 **디코더가 실제 방출하는 것**에서 유도한다 (§1g v5 R3#1):
+/// run-내 field 접힘(begin..end 같은 run — `convert_run` pairing 미러)은
+/// 사이 텍스트가 (n,0), cross-run field 는 begin/end 만 (8,0) 이고 사이
+/// 텍스트는 일반 방출이라 1:1. 소비량을 알 수 없는 자식(미지 Switch·
+/// Other·StrayText·`<hp:t>` 내 미지 요소·다중 payload ctrl)은 `Err` —
+/// 캐시 fail-closed (문서 디코드는 계속된다).
+fn build_paragraph_wire_map(hx: &HxParagraph) -> Result<crate::wire_text_map::WireTextMap, String> {
+    build_wire_map_over_runs(&hx.runs, 0)
+}
+
+/// [`build_paragraph_wire_map`] 의 본체 — 인코더도 **방출한 run 트리**에
+/// 동일 맵을 적용해 왕복 대칭을 구성적으로 보장한다 (§1g v5 변경 4:
+/// 방출-통합). `injected_leading_ctrls` = 인코더가 직렬화 후 문자열로
+/// 주입하는 선행 ctrl 수 (colPr/머리말/꼬리말/쪽번호 — 트리에 없어
+/// 맵이 못 보는 (8,0) 유닛; 전부 영-core 라 상호 순서는 무관).
+pub(crate) fn build_wire_map_over_runs(
+    runs: &[crate::schema::section::HxRun],
+    injected_leading_ctrls: usize,
+) -> Result<crate::wire_text_map::WireTextMap, String> {
+    use crate::schema::section::{HxRunChildKind as K, HxTextPart};
+    let mut b = crate::wire_text_map::WireMapBuilder::new();
+    for _ in 0..injected_leading_ctrls {
+        b.push_span(8, 0);
+    }
+    for hx_run in runs {
+        let order = if hx_run.child_order.is_empty() {
+            legacy_child_order(hx_run)
+        } else {
+            hx_run.child_order.clone()
+        };
+        // convert_run 의 run-local field 접힘 상태 미러.
+        let mut in_field = false;
+        for &(kind, idx) in &order {
+            match kind {
+                K::Text => {
+                    for part in &hx_run.texts[idx].parts {
+                        match part {
+                            HxTextPart::Text(s) => {
+                                // The ws-only sentinel is the decoder's own mark,
+                                // not wire text: count what the run emits.
+                                let s = crate::wire_xml::strip_ws_sentinel(s);
+                                let n = s.encode_utf16().count() as u32;
+                                if n == 0 {
+                                    continue;
+                                }
+                                if in_field {
+                                    b.push_span(n, 0);
+                                } else {
+                                    b.advance_identity(n);
+                                }
+                            }
+                            HxTextPart::Tab { .. } => {
+                                if in_field {
+                                    b.push_span(8, 0);
+                                } else {
+                                    b.push_span(8, 1);
+                                }
+                            }
+                            HxTextPart::LineBreak {}
+                            | HxTextPart::Hypen {}
+                            | HxTextPart::NbSpace {}
+                            | HxTextPart::FwSpace {} => {
+                                if in_field {
+                                    b.push_span(1, 0);
+                                } else {
+                                    b.advance_identity(1);
+                                }
+                            }
+                            // 한컴 titleMark 는 `<t>` 내부 — HWP5 0x08
+                            // 미러 = wire 8·가시 0.
+                            HxTextPart::TitleMark { .. } => b.push_span(8, 0),
+                            // markpen 은 HWP5 range-tag (스트림 유닛 0) —
+                            // corpus 프로브: native 327본 중 markpen 1본,
+                            // 전부 한 줄 (§1g v3).
+                            HxTextPart::MarkpenBegin {} | HxTextPart::MarkpenEnd {} => {}
+                            HxTextPart::Other => {
+                                return Err("unknown inline element in <hp:t>".into());
+                            }
+                        }
+                    }
+                }
+                K::Ctrl => {
+                    let ctrl = &hx_run.ctrls[idx];
+                    let payloads = usize::from(ctrl.col_pr.is_some())
+                        + usize::from(ctrl.header.is_some())
+                        + usize::from(ctrl.footer.is_some())
+                        + usize::from(ctrl.page_num.is_some())
+                        + usize::from(ctrl.foot_note.is_some())
+                        + usize::from(ctrl.end_note.is_some())
+                        + usize::from(ctrl.bookmark.is_some())
+                        + usize::from(ctrl.indexmark.is_some())
+                        + usize::from(ctrl.field_begin.is_some())
+                        + usize::from(ctrl.field_end.is_some())
+                        + usize::from(ctrl.auto_num.is_some())
+                        + usize::from(ctrl.new_num.is_some())
+                        + usize::from(ctrl.page_hiding.is_some());
+                    if payloads != 1 {
+                        return Err(format!(
+                            "<hp:ctrl> wrapper with {payloads} payloads (expected exactly 1)"
+                        ));
+                    }
+                    b.push_span(8, 0);
+                    if ctrl.field_begin.is_some() {
+                        in_field = true;
+                    }
+                    if ctrl.field_end.is_some() {
+                        in_field = false;
+                    }
+                }
+                K::SecPr
+                | K::Table
+                | K::Picture
+                | K::Rect
+                | K::Line
+                | K::Ellipse
+                | K::Polygon
+                | K::Curve
+                | K::ConnectLine
+                | K::Container
+                | K::TextArt
+                | K::Equation
+                | K::Dutmal
+                | K::Compose
+                | K::TitleMark => b.push_span(8, 0),
+                K::Switch => {
+                    // 알려진 chart 캐리어만 (8,0) — 미지 switch 내용은
+                    // 소비량 미상 (v4 R3#6: 차트 일괄 드롭은 퇴행).
+                    let is_chart = hx_run
+                        .switches
+                        .get(idx)
+                        .and_then(|sw| sw.case.as_ref())
+                        .is_some_and(|case| case.chart.is_some());
+                    if is_chart {
+                        b.push_span(8, 0);
+                    } else {
+                        return Err("unknown <hp:switch> content".into());
+                    }
+                }
+                K::Other => return Err("unknown run child element".into()),
+                K::StrayText => return Err("stray run-level text".into()),
+            }
+        }
+    }
+    b.finish().map_err(|e| e.to_string())
+}
+
+/// Converts an `HxParagraph` to a Core `Paragraph`.
+///
+/// Returns the paragraph and optionally extracted page settings
+/// (from the first run's `<hp:secPr>`).
+fn convert_paragraph(
+    hx: &HxParagraph,
+    is_first: bool,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<(Paragraph, Option<PageSettings>)> {
+    const MAX_STYLE_INDEX: u32 = 100_000;
+    if hx.para_pr_id_ref > MAX_STYLE_INDEX {
+        return Err(crate::error::HwpxError::InvalidStructure {
+            detail: format!(
+                "paraPrIDRef {} exceeds maximum allowed index {}",
+                hx.para_pr_id_ref, MAX_STYLE_INDEX,
+            ),
+        });
+    }
+    let para_shape_id = ParaShapeIndex::new(hx.para_pr_id_ref as usize);
+    let mut page_settings = None;
+
+    let mut runs = Vec::new();
+    let mut has_title_mark = false;
+    for (run_idx, hx_run) in hx.runs.iter().enumerate() {
+        // Extract page settings from secPr in first paragraph
+        if is_first && page_settings.is_none() {
+            if let Some(sec_pr) = &hx_run.sec_pr {
+                page_settings = extract_page_settings(sec_pr);
+            }
+        }
+
+        // Detect titleMark for TOC participation
+        if let Some(tm) = &hx_run.title_mark {
+            if !tm.ignore {
+                has_title_mark = true;
+            }
+        }
+
+        ctx.enter(super::PathSeg::Run(run_idx));
+        let result = convert_run(hx_run, depth, ctx);
+        ctx.leave();
+        let mut converted_runs = result?;
+        runs.append(&mut converted_runs);
+    }
+
+    // Normalize empty paragraphs: HWPX files from 한글 can have empty paragraphs
+    // (blank lines). Core's validate() requires at least 1 run per paragraph.
+    // The placeholder keeps the first authored run's charPrIDRef — visually
+    // empty paragraphs/cells still carry a real character style on the wire,
+    // and editing surfaces (cell stamping, set-cell) restore styled text from
+    // it. Index 0 is only for paragraphs with no <hp:run> at all.
+    if runs.is_empty() {
+        let char_shape_id = hx
+            .runs
+            .first()
+            .map_or(CharShapeIndex::new(0), |r| CharShapeIndex::new(r.char_pr_id_ref as usize));
+        runs.push(Run::text("", char_shape_id));
+    }
+
+    // Best-effort heading level: always decodes as `Some(1)` when a titleMark
+    // is present. Exact level inference (1-7) requires mapping `styleIDRef` to
+    // style names (e.g. "개요 1".."개요 7"), which is not yet implemented.
+    // This limitation is intentional: roundtrip fidelity of the heading level
+    // integer is not guaranteed; callers should not rely on the decoded value
+    // being the true outline depth from the original document.
+    let heading_level = if has_title_mark { Some(1) } else { None };
+
+    let style_id =
+        if hx.style_id_ref == 0 { None } else { Some(StyleIndex::new(hx.style_id_ref as usize)) };
+
+    // 줄 조판 캐시 승격 (decode-only). 인코더는 기본적으로 재방출하지 않는다.
+    //
+    // W1b: 한컴 textpos = HWP5 raw 스트림 좌표 (확장 marker 종류 무관
+    // 8유닛 — §1f 보편 규칙). 문단 전체 자식을 걷는 wire ledger 로 Core
+    // `text_content()` 가시 좌표로 정규화한다 (종전 선두-균일 차감은 중간
+    // marker 문단을 무음 오절단 — 철폐). 실패 = fail-closed: 캐시 미승격
+    // + `DecodeWarning::LayoutCacheDropped` (추측 좌표 승격 금지).
+    let layout_cache = hx.linesegarray.as_ref().and_then(|array| {
+        let map = match build_paragraph_wire_map(hx) {
+            Ok(map) => map,
+            Err(reason) => {
+                ctx.cache_dropped(reason);
+                return None;
+            }
+        };
+        // ledger↔방출 정합 자가검증: 예측 Core 총길이 == 실제 방출 텍스트
+        // 총길이 (불일치 = ledger/방출 분기 — choke, §1g v5 변경 4).
+        let emitted_core: u32 = runs
+            .iter()
+            .filter_map(|r| r.content.plain_text())
+            .map(|t| t.encode_utf16().count() as u32)
+            .sum();
+        if map.core_end() != emitted_core {
+            ctx.cache_dropped(format!(
+                "ledger/emission core length mismatch (map {} vs emitted {emitted_core})",
+                map.core_end()
+            ));
+            return None;
+        }
+        let mut lines = Vec::with_capacity(array.items.len());
+        for s in &array.items {
+            match map.to_core(s.textpos) {
+                Ok(textpos) => lines.push(hwpforge_core::layout::LineSeg {
+                    textpos,
+                    vertpos: s.vertpos,
+                    vertsize: s.vertsize,
+                    textheight: s.textheight,
+                    baseline: s.baseline,
+                    spacing: s.spacing,
+                    horzpos: s.horzpos,
+                    horzsize: s.horzsize,
+                    flags: s.flags,
+                }),
+                Err(e) => {
+                    ctx.cache_dropped(format!("lineseg textpos {}: {e}", s.textpos));
+                    return None;
+                }
+            }
+        }
+        Some(hwpforge_core::layout::LayoutCache::new(lines))
+    });
+
+    let paragraph = Paragraph {
+        runs,
+        para_shape_id,
+        column_break: hx.column_break != 0,
+        page_break: hx.page_break != 0,
+        heading_level,
+        style_id,
+        layout_cache,
+    };
+    Ok((paragraph, page_settings))
+}
+
+/// Converts an `HxRun` into one or more Core `Run`s.
+///
+/// A single HxRun can contain multiple `<hp:t>`, `<hp:tbl>`, `<hp:pic>`,
+/// `<hp:ctrl>` (footnote/endnote), and `<hp:rect>` (textbox) elements.
+/// Each is converted to a separate Run with the same charPrIDRef.
+fn convert_run(hx: &HxRun, depth: usize, ctx: &mut DecodeCtx) -> HwpxResult<Vec<Run>> {
+    const MAX_STYLE_INDEX: u32 = 100_000;
+    if hx.char_pr_id_ref > MAX_STYLE_INDEX {
+        return Err(crate::error::HwpxError::InvalidStructure {
+            detail: format!(
+                "charPrIDRef {} exceeds maximum allowed index {}",
+                hx.char_pr_id_ref, MAX_STYLE_INDEX,
+            ),
+        });
+    }
+    let char_shape_id = CharShapeIndex::new(hx.char_pr_id_ref as usize);
+    let mut runs = Vec::new();
+
+    // W1a (이미지/글상자 에픽): 자식을 **문서 순서**(child_order 사이드카)로
+    // 평탄화한다 — 종전 by-kind 고정 순서는 `<t>a</t><pic/><t>b</t>` 를
+    // Core `[a, b, pic]` 으로 재배열해 인라인 객체의 앵커 위치를 왜곡했다.
+    //
+    // field pairing 도 순서 기반: fieldBegin 과 fieldEnd **사이**의 텍스트
+    // 자식이 곧 필드 본문이다 — 종전의 `texts.len()==1` 모호성 다운그레이드
+    // (gotcha #30)는 순서 보존으로 철폐. begin 앞/end 뒤 텍스트는 정상
+    // 방출된다 (종전엔 pair 존재 시 run 의 전 텍스트가 드롭 — 한컴 병합
+    // run 의 충실도 개선).
+    //
+    // `HxText::to_run_content` preserves any `<hp:tab>` attribute payload
+    // (`width` / `leader` / `tab_type`) as `RunContent::InlineText` —
+    // see `.docs/debug/2026-05-27_hwpx_decoder_inline_tab_attrs_lost.md`.
+    let order = if hx.child_order.is_empty() {
+        // 수동 생성 HxRun(테스트·내부 도구) 폴백 — 종전 by-kind 순서 재현.
+        legacy_child_order(hx)
+    } else {
+        hx.child_order.clone()
+    };
+
+    let mut field_begin: Option<&HxFieldBegin> = None;
+    let mut field_begin_char_shape: CharShapeIndex = char_shape_id;
+    let mut field_body = String::new();
+
+    for &(kind, idx) in &order {
+        let in_formula = field_begin.as_ref().is_some_and(|field| field.field_type == "FORMULA");
+        let starts_formula = matches!(kind, HxRunChildKind::Ctrl)
+            && hx.ctrls[idx].field_begin.as_ref().is_some_and(|field| field.field_type == "FORMULA");
+        if in_formula || starts_formula {
+            let invalid = || HwpxError::InvalidStructure {
+                detail: "unsupported content inside formula field".into(),
+            };
+            match kind {
+                HxRunChildKind::Text if in_formula => {
+                    use crate::schema::section::HxTextPart;
+                    if !hx.texts[idx].parts.iter().all(|part| matches!(part,
+                        HxTextPart::Text(_) | HxTextPart::LineBreak {}
+                        | HxTextPart::Tab { width: None, leader: None, tab_type: None }
+                    )) { return Err(invalid()); }
+                }
+                HxRunChildKind::Ctrl => {
+                    let ctrl = &hx.ctrls[idx];
+                    let count = usize::from(ctrl.col_pr.is_some()) + usize::from(ctrl.header.is_some())
+                        + usize::from(ctrl.footer.is_some()) + usize::from(ctrl.page_num.is_some())
+                        + usize::from(ctrl.foot_note.is_some()) + usize::from(ctrl.end_note.is_some())
+                        + usize::from(ctrl.bookmark.is_some()) + usize::from(ctrl.indexmark.is_some())
+                        + usize::from(ctrl.field_begin.is_some()) + usize::from(ctrl.field_end.is_some())
+                        + usize::from(ctrl.auto_num.is_some()) + usize::from(ctrl.new_num.is_some())
+                        + usize::from(ctrl.page_hiding.is_some());
+                    if count != 1 || (in_formula && ctrl.field_end.is_none()) {
+                        return Err(invalid());
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        match kind {
+            HxRunChildKind::Text => {
+                let text = &hx.texts[idx];
+                if field_begin.is_some() {
+                    // 마커 사이 텍스트 = 필드 본문 (문서 순서라 무모호).
+                    field_body.push_str(&text.text());
+                    continue;
+                }
+                let content = text.to_run_content();
+                let keep = match &content {
+                    RunContent::Text(s) => !s.is_empty(),
+                    RunContent::InlineText(it) => !it.segments.is_empty(),
+                    _ => true,
+                };
+                if keep {
+                    runs.push(Run { content, char_shape_id });
+                }
+            }
+            HxRunChildKind::Table => {
+                let core_table = convert_table(&hx.tables[idx], depth, ctx)?;
+                runs.push(Run { content: RunContent::Table(Box::new(core_table)), char_shape_id });
+            }
+            HxRunChildKind::Picture => {
+                if let Some(image) = convert_picture(&hx.pictures[idx], depth, ctx)? {
+                    runs.push(Run { content: RunContent::Image(image), char_shape_id });
+                }
+            }
+            HxRunChildKind::Ctrl => {
+                convert_ctrl_child(
+                    &hx.ctrls[idx],
+                    char_shape_id,
+                    depth,
+                    &mut runs,
+                    &mut field_begin,
+                    &mut field_begin_char_shape,
+                    &mut field_body,
+                    ctx,
+                )?;
+            }
+            HxRunChildKind::Rect => {
+                if let Some(run) = decode_textbox(&hx.rects[idx], char_shape_id, depth, ctx)? {
+                    runs.push(run);
+                }
+            }
+            HxRunChildKind::Line => {
+                runs.push(decode_line(&hx.lines[idx], char_shape_id, depth, ctx)?);
+            }
+            HxRunChildKind::Ellipse => {
+                let ellipse = &hx.ellipses[idx];
+                if ellipse.has_arc_pr == 1 {
+                    runs.push(decode_arc(ellipse, char_shape_id, depth, ctx)?);
+                } else {
+                    runs.push(decode_ellipse(ellipse, char_shape_id, depth, ctx)?);
+                }
+            }
+            HxRunChildKind::Polygon => {
+                runs.push(decode_polygon(&hx.polygons[idx], char_shape_id, depth, ctx)?);
+            }
+            HxRunChildKind::Curve => {
+                runs.push(decode_curve(&hx.curves[idx], char_shape_id, depth, ctx)?);
+            }
+            HxRunChildKind::TextArt => {
+                runs.push(decode_textart(&hx.textarts[idx], char_shape_id, depth)?);
+            }
+            HxRunChildKind::ConnectLine => {
+                runs.push(decode_connect_line(&hx.connect_lines[idx], char_shape_id, depth, ctx)?);
+            }
+            HxRunChildKind::Container => {
+                if let Some(run) = decode_container(&hx.containers[idx], char_shape_id, depth, ctx)?
+                {
+                    runs.push(run);
+                }
+            }
+            HxRunChildKind::Equation => {
+                runs.push(decode_equation(&hx.equations[idx], char_shape_id)?);
+            }
+            HxRunChildKind::Dutmal => {
+                runs.push(decode_dutmal(&hx.dutmals[idx], char_shape_id));
+            }
+            HxRunChildKind::Compose => {
+                runs.push(decode_compose(&hx.composes[idx], char_shape_id));
+            }
+            // secPr/titleMark 는 구역·문단 수준에서 소비, switch 는 차트
+            // 전용 경로 소유, Other/StrayText 는 미지 요소 자리 — run
+            // 방출 없음 (ledger 가 fail-closed 신호로 소비).
+            HxRunChildKind::SecPr
+            | HxRunChildKind::TitleMark
+            | HxRunChildKind::Switch
+            | HxRunChildKind::Other
+            | HxRunChildKind::StrayText => {}
+        }
+    }
+
+    // Handle self-closing fieldBegin without a matching fieldEnd (e.g. bookmark span start)
+    if let Some(fb) = field_begin.take() {
+        if fb.field_type == "FORMULA" {
+            return Err(HwpxError::InvalidStructure { detail: "formula field has no matching end".into() });
+        }
+        if fb.field_type == "BOOKMARK" {
+            runs.push(Run {
+                content: RunContent::Control(Box::new(Control::Bookmark {
+                    name: fb.name.clone(),
+                    bookmark_type: hwpforge_foundation::BookmarkType::SpanStart,
+                })),
+                char_shape_id: field_begin_char_shape,
+            });
+        }
+    }
+
+    Ok(runs)
+}
+
+/// `<hp:ctrl>` 자식 하나를 문서 순서 위치에서 변환한다 (W1a 분리 헬퍼).
+///
+/// footnote/endnote/bookmark/indexmark/autoNum/newNum/pageHiding 은 즉시
+/// run 으로, fieldBegin/fieldEnd 는 순서 기반 pairing 상태를 갱신한다.
+#[allow(clippy::too_many_arguments)]
+fn convert_ctrl_child<'a>(
+    ctrl: &'a HxCtrl,
+    char_shape_id: CharShapeIndex,
+    depth: usize,
+    runs: &mut Vec<Run>,
+    field_begin: &mut Option<&'a HxFieldBegin>,
+    field_begin_char_shape: &mut CharShapeIndex,
+    field_body: &mut String,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<()> {
+    {
+        if let Some(run) = decode_footnote(ctrl, char_shape_id, depth, ctx)? {
+            runs.push(run);
+        }
+        if let Some(run) = decode_endnote(ctrl, char_shape_id, depth, ctx)? {
+            runs.push(run);
+        }
+        if let Some(run) = decode_bookmark(ctrl, char_shape_id) {
+            runs.push(run);
+        }
+        if let Some(run) = decode_indexmark(ctrl, char_shape_id) {
+            runs.push(run);
+        }
+        // Field begin: remember for pairing with fieldEnd — 사이드카 순서
+        // 덕에 이후 마주치는 텍스트는 정확히 마커 사이 본문이다 (W1a).
+        if let Some(fb) = &ctrl.field_begin {
+            if field_begin.as_ref().is_some_and(|current| current.field_type == "FORMULA" || fb.field_type == "FORMULA") {
+                return Err(HwpxError::InvalidStructure { detail: "nested formula field".into() });
+            }
+            *field_begin = Some(fb);
+            *field_begin_char_shape = char_shape_id;
+            field_body.clear();
+        }
+        // Field end: pair with remembered fieldBegin and emit control.
+        // 본문 = begin 이후 누적된 field_body — 문서 순서라 무모호하므로
+        // 종전의 `texts.len()==1` 다운그레이드(gotcha #30)는 철폐한다.
+        if let Some(end) = &ctrl.field_end {
+            if let Some(fb) = field_begin.take() {
+                if fb.field_type == "FORMULA" && (end.begin_id_ref != fb.id || end.fieldid != fb.fieldid) {
+                    return Err(HwpxError::InvalidStructure { detail: "formula field end does not match begin".into() });
+                }
+                if let Some(run) =
+                    decode_field_control(fb, field_body, *field_begin_char_shape, depth, true, ctx)?
+                {
+                    runs.push(run);
+                }
+                field_body.clear();
+            }
+        }
+        // AutoNum (inline page number) — Wave 12n: routed to
+        // Control::InlinePageNumber. Architect review CRITICAL: keep
+        // current-page (`PAGE`) and total-page (`TOTAL_PAGE`) distinct;
+        // collapsing them would lose user-visible semantics.
+        if let Some(an) = &ctrl.auto_num {
+            let kind = match an.num_type.as_str() {
+                "PAGE" => Some(hwpforge_core::control::InlinePageKind::CurrentPage),
+                "TOTAL_PAGE" => Some(hwpforge_core::control::InlinePageKind::TotalPages),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                runs.push(Run {
+                    content: RunContent::Control(Box::new(Control::InlinePageNumber { kind })),
+                    char_shape_id,
+                });
+            }
+        }
+        // NewNum (새 번호 지정) — W2: `<hp:newNum num numType/>` →
+        // Control::NewNumber. 미지 numType 문자열은 타입을 지어내는 대신
+        // Unknown 으로 carry (인코더가 스킵 — atno Unknown 대칭).
+        if let Some(nn) = &ctrl.new_num {
+            use hwpforge_core::control::NewNumberKind;
+            let kind = match nn.num_type.as_str() {
+                "PAGE" => NewNumberKind::Page,
+                "FOOTNOTE" => NewNumberKind::Footnote,
+                "ENDNOTE" => NewNumberKind::Endnote,
+                "PICTURE" => NewNumberKind::Picture,
+                "TABLE" => NewNumberKind::Table,
+                "EQUATION" => NewNumberKind::Equation,
+                _ => NewNumberKind::Unknown,
+            };
+            runs.push(Run {
+                content: RunContent::Control(Box::new(Control::NewNumber { kind, number: nn.num })),
+                char_shape_id,
+            });
+        }
+        // PageHiding (감추기) — W3: `<hp:pageHiding 6속성/>` →
+        // Control::PageHiding (F2 한컴 실측: "0"/"1" 병기).
+        if let Some(ph) = &ctrl.page_hiding {
+            runs.push(Run {
+                content: RunContent::Control(Box::new(Control::PageHiding {
+                    hide_header: ph.hide_header != 0,
+                    hide_footer: ph.hide_footer != 0,
+                    hide_master_page: ph.hide_master_page != 0,
+                    hide_border: ph.hide_border != 0,
+                    hide_fill: ph.hide_fill != 0,
+                    hide_page_num: ph.hide_page_num != 0,
+                })),
+                char_shape_id,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Converts an `HxTable` into a Core `Table`.
+fn convert_table(hx: &HxTable, depth: usize, ctx: &mut DecodeCtx) -> HwpxResult<Table> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(HwpxError::InvalidStructure {
+            detail: format!("table nesting depth {} exceeds limit of {}", depth, MAX_NESTING_DEPTH,),
+        });
+    }
+
+    let mut rows: Vec<TableRow> = Vec::with_capacity(hx.rows.len());
+    for (row_idx, hx_row) in hx.rows.iter().enumerate() {
+        let mut cells: Vec<TableCell> = Vec::with_capacity(hx_row.cells.len());
+        for (cell_idx, cell) in hx_row.cells.iter().enumerate() {
+            ctx.enter(super::PathSeg::TableCell { row: row_idx, cell: cell_idx });
+            let result = convert_table_cell(cell, depth, ctx);
+            ctx.leave();
+            cells.push(result?);
+        }
+        let height: Option<HwpUnit> = cells.iter().filter_map(|cell| cell.height).max();
+        let row: TableRow = match height {
+            Some(value) => TableRow::with_height(cells, value),
+            None => TableRow::new(cells),
+        };
+        let is_header: bool = decode_table_row_header(hx_row)?;
+        rows.push(row.with_header(is_header));
+    }
+    validate_leading_header_rows(&rows)?;
+
+    // Validate declared row count matches actual row count
+    if hx.rows.len() != hx.row_cnt as usize {
+        return Err(HwpxError::InvalidStructure {
+            detail: format!(
+                "Table declared rowCnt={} but contains {} <tr> elements",
+                hx.row_cnt,
+                hx.rows.len()
+            ),
+        });
+    }
+
+    let caption = hx.caption.as_ref().map(|c| convert_hx_caption(c, depth, ctx)).transpose()?;
+
+    let page_break: TablePageBreak = decode_table_page_break(&hx.page_break)?;
+    let width: Option<HwpUnit> = match hx.sz.as_ref() {
+        Some(sz) if sz.width > 0 => HwpUnit::new(sz.width).map(Some).map_err(|_| {
+            HwpxError::InvalidStructure { detail: format!("invalid table width: {}", sz.width) }
+        })?,
+        _ => None,
+    };
+    let cell_spacing: Option<HwpUnit> = match i32::try_from(hx.cell_spacing) {
+        Ok(value) => decode_optional_hwp_unit(value, "table cellSpacing")?,
+        Err(_) => {
+            return Err(HwpxError::InvalidStructure {
+                detail: format!("table cellSpacing out of range: {}", hx.cell_spacing),
+            });
+        }
+    };
+
+    let mut table: Table =
+        Table::new(rows).with_page_break(page_break).with_repeat_header(hx.repeat_header != 0);
+    if let Some(value) = width {
+        table = table.with_width(value);
+    }
+    if let Some(value) = caption {
+        table = table.with_caption(value);
+    }
+    if let Some(value) = cell_spacing {
+        table = table.with_cell_spacing(value);
+    }
+    if hx.border_fill_id_ref > 0 {
+        table = table.with_border_fill_id(hx.border_fill_id_ref);
+    }
+    if let Some(value) = decode_table_margin(hx.out_margin.as_ref())? {
+        table = table.with_out_margin(value);
+    }
+    if let Some(value) = decode_table_margin(hx.in_margin.as_ref())? {
+        table = table.with_in_margin(value);
+    }
+    // decode-only 캐시 승격: 재저장 sz height (0/absent = None — native 저작
+    // 분할 표 실측, 분할 표에서 양수값은 첫 조각 높이) + 기본 flow pos 판별
+    // (렌더러의 verified-profile admission 용).
+    let saved_sz_height = match hx.sz.as_ref() {
+        Some(sz) if sz.height > 0 => {
+            Some(HwpUnit::new(sz.height).map_err(|_| HwpxError::InvalidStructure {
+                detail: format!("invalid table sz height: {}", sz.height),
+            })?)
+        }
+        _ => None,
+    };
+    table = table.with_layout_cache(TableLayoutCache::new(
+        saved_sz_height,
+        table_pos_is_default_flow(hx.pos.as_ref()),
+    ));
+    Ok(table)
+}
+
+/// wire `<hp:pos>` 가 기본 inline-flow 조합인지 (pos 없음 = 기본).
+fn table_pos_is_default_flow(pos: Option<&crate::schema::section::HxTablePos>) -> bool {
+    let Some(pos) = pos else {
+        return true;
+    };
+    pos.treat_as_char == 0
+        && pos.flow_with_text == 1
+        && pos.allow_overlap == 0
+        && pos.vert_rel_to.eq_ignore_ascii_case("PARA")
+        && pos.horz_rel_to.eq_ignore_ascii_case("COLUMN")
+        && pos.vert_offset == 0
+        && pos.horz_offset == 0
+}
+
+/// Converts an `HxTableCell` into a Core `TableCell`.
+fn convert_table_cell(
+    hx: &HxTableCell,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<TableCell> {
+    let paragraphs = if let Some(sub_list) = &hx.sub_list {
+        let mut out = Vec::with_capacity(sub_list.paragraphs.len());
+        for (i, hx_para) in sub_list.paragraphs.iter().enumerate() {
+            ctx.enter(super::PathSeg::NestedParagraph(i));
+            let result = convert_paragraph(hx_para, false, depth + 1, ctx);
+            ctx.leave();
+            let (para, _) = result?;
+            out.push(para);
+        }
+        out
+    } else {
+        vec![Paragraph::new(ParaShapeIndex::new(0))]
+    };
+
+    let (col_span, row_span) =
+        hx.cell_span.as_ref().map(|cs| (cs.col_span as u16, cs.row_span as u16)).unwrap_or((1, 1));
+
+    let width =
+        hx.cell_sz.as_ref().and_then(|sz| HwpUnit::new(sz.width).ok()).unwrap_or(HwpUnit::ZERO);
+    let height: Option<HwpUnit> = match hx.cell_sz.as_ref() {
+        Some(sz) => decode_optional_hwp_unit(sz.height, "table cell height")?,
+        None => None,
+    };
+    // H5: 한컴은 hasMargin="0" 이어도 `<hp:cellMargin>` 에 실효값을 쓴다 —
+    // 셀 오버라이드 여부의 진실은 `tc@hasMargin` 이다. element 존재만 보고
+    // 승격하면 표 inMargin fallback 이 영원히 죽는다.
+    let margin: Option<TableMargin> =
+        if hx.has_margin != 0 { decode_table_margin(hx.cell_margin.as_ref())? } else { None };
+    let vertical_align: Option<TableVerticalAlign> = match hx.sub_list.as_ref() {
+        Some(sub_list) => decode_table_vertical_align(&sub_list.vert_align)?,
+        None => None,
+    };
+
+    let mut cell: TableCell = TableCell::with_span(paragraphs, width, col_span, row_span);
+    if let Some(value) = height {
+        cell = cell.with_height(value);
+    }
+    if hx.border_fill_id_ref > 0 {
+        cell = cell.with_border_fill_id(hx.border_fill_id_ref);
+    }
+    if let Some(value) = margin {
+        cell = cell.with_margin(value);
+    }
+    if let Some(value) = vertical_align {
+        cell = cell.with_vertical_align(value);
+    }
+    Ok(cell)
+}
+
+fn decode_table_row_header(hx: &HxTableRow) -> HwpxResult<bool> {
+    if hx.cells.is_empty() {
+        return Ok(false);
+    }
+
+    let header_count = hx.cells.iter().filter(|cell| cell.header != 0).count();
+    if header_count == 0 {
+        Ok(false)
+    } else if header_count == hx.cells.len() {
+        Ok(true)
+    } else {
+        Err(HwpxError::InvalidStructure {
+            detail: format!(
+                "mixed table header markers within a row: header_cells={} total_cells={}",
+                header_count,
+                hx.cells.len()
+            ),
+        })
+    }
+}
+
+fn validate_leading_header_rows(rows: &[TableRow]) -> HwpxResult<()> {
+    let mut seen_non_header_row: bool = false;
+    for (row_index, row) in rows.iter().enumerate() {
+        if row.is_header {
+            if seen_non_header_row {
+                return Err(HwpxError::InvalidStructure {
+                    detail: format!(
+                        "non-leading table header row at index {row_index}; header rows must form a leading block"
+                    ),
+                });
+            }
+        } else {
+            seen_non_header_row = true;
+        }
+    }
+    Ok(())
+}
+
+/// Converts an `HxPic` into a Core `Image`, if it has a valid image reference.
+fn convert_picture(hx: &HxPic, depth: usize, ctx: &mut DecodeCtx) -> HwpxResult<Option<Image>> {
+    let img = match hx.img.as_ref() {
+        Some(img) if !img.binary_item_id_ref.is_empty() => img,
+        _ => return Ok(None),
+    };
+
+    let path = format!("BinData/{}", img.binary_item_id_ref);
+    let format = guess_image_format(&img.binary_item_id_ref);
+
+    // 표시 크기 선택 (W2b fixture 실측 — 에픽 문서 §4): `<hp:sz>` 가
+    // 항상 실표시 크기다 (한컴-authored 3소스 전수: crop/resize 포함
+    // curSz==sz 이거나, 재저장 산출물처럼 curSz=(0,0) 미설정). 0 은
+    // "미설정" 이므로 0 이 아닌 첫 후보를 sz → curSz → orgSz 순으로
+    // 고른다.
+    let candidates = [
+        hx.sz.as_ref().map(|s| (s.width, s.height)),
+        hx.cur_sz.as_ref().map(|s| (s.width, s.height)),
+        hx.org_sz.as_ref().map(|s| (s.width, s.height)),
+    ];
+    let (width, height) = candidates
+        .into_iter()
+        .flatten()
+        .find(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| {
+            (HwpUnit::new(w).unwrap_or(HwpUnit::ZERO), HwpUnit::new(h).unwrap_or(HwpUnit::ZERO))
+        })
+        .unwrap_or((HwpUnit::ZERO, HwpUnit::ZERO));
+
+    let caption = hx.caption.as_ref().map(|c| convert_hx_caption(c, depth, ctx)).transpose()?;
+    let placement = decode_image_placement(hx);
+
+    let mut image: Image = Image::new(path, width, height, format);
+    if let Some(value) = caption {
+        image = image.with_caption(value);
+    }
+    if let Some(value) = placement {
+        image = image.with_placement(value);
+    }
+    if let Some(geometry) = decode_picture_geometry(hx) {
+        image.picture_geometry = Some(geometry);
+        image.inst_id = hx.id.parse::<u64>().ok().map(hwpforge_core::ObjectId::new);
+    }
+    Ok(Some(image))
+}
+
+fn decode_picture_geometry(hx: &HxPic) -> Option<hwpforge_core::image::PictureGeometry> {
+    let img = hx.img.as_ref()?;
+    let flip = hx.flip.as_ref()?;
+    let rotation = hx.rotation_info.as_ref()?;
+    if img.bright != 0 || img.contrast != 0 || img.effect != "REAL_PIC" || img.alpha != "0"
+        || flip.horizontal != 0 || flip.vertical != 0 || rotation.angle != 0 || rotation.rotate_image != 1 {
+        return None;
+    }
+    let offset = hx.offset.as_ref()?;
+    let original = hx.org_sz.as_ref()?;
+    let current = hx.cur_sz.as_ref()?;
+    let rendering = hx.rendering_info.as_ref()?;
+    let matrix = |m: &crate::schema::section::HxMatrix| -> Option<[f64; 6]> {
+        let values = [&m.e1, &m.e2, &m.e3, &m.e4, &m.e5, &m.e6];
+        let mut result = [0.0; 6];
+        for (i, value) in values.iter().enumerate() {
+            result[i] = value.parse::<f64>().ok()?;
+            if !result[i].is_finite() { return None; }
+        }
+        Some(result)
+    };
+    let rect = hx.img_rect.as_ref()?;
+    let clip = hx.img_clip.as_ref()?;
+    let margin = hx.in_margin.as_ref()?;
+    let dim = hx.img_dim.as_ref()?;
+    let outer = hx.out_margin.as_ref()?;
+    Some(hwpforge_core::image::PictureGeometry {
+        offset: [offset.x, offset.y], original_size: [original.width, original.height],
+        current_size: [current.width, current.height], rotation_angle: rotation.angle,
+        rotation_center: [rotation.center_x, rotation.center_y],
+        matrices: [matrix(&rendering.trans_matrix)?, matrix(&rendering.sca_matrix)?, matrix(&rendering.rot_matrix)?],
+        rectangle: [[rect.pt0.x, rect.pt0.y], [rect.pt1.x, rect.pt1.y], [rect.pt2.x, rect.pt2.y], [rect.pt3.x, rect.pt3.y]],
+        clip: [clip.left, clip.top, clip.right, clip.bottom],
+        inner_margin: [u16::try_from(margin.left).ok()?, u16::try_from(margin.right).ok()?, u16::try_from(margin.top).ok()?, u16::try_from(margin.bottom).ok()?],
+        image_dimension: [dim.dim_width, dim.dim_height], picture_instance_id: hx.instid.parse().ok()?, z_order: hx.z_order,
+        outer_margin: [u16::try_from(outer.left).ok()?, u16::try_from(outer.right).ok()?, u16::try_from(outer.top).ok()?, u16::try_from(outer.bottom).ok()?],
+        description: hx.shape_comment.as_ref().map(|comment| comment.text.clone()),
+    })
+}
+
+fn decode_image_placement(hx: &HxPic) -> Option<ObjectPlacement> {
+    let pos = hx.pos.as_ref()?;
+
+    Some(ObjectPlacement {
+        text_wrap: if hx.text_wrap.is_empty() {
+            ObjectTextWrap::TopAndBottom
+        } else {
+            ObjectTextWrap::from_hwpx(&hx.text_wrap)
+        },
+        text_flow: if hx.text_flow.is_empty() {
+            ObjectTextFlow::BothSides
+        } else {
+            ObjectTextFlow::from_hwpx(&hx.text_flow)
+        },
+        treat_as_char: pos.treat_as_char != 0,
+        flow_with_text: pos.flow_with_text != 0,
+        allow_overlap: pos.allow_overlap != 0,
+        vert_rel_to: if pos.vert_rel_to.is_empty() {
+            ObjectRelativeTo::Para
+        } else {
+            ObjectRelativeTo::from_hwpx(&pos.vert_rel_to)
+        },
+        horz_rel_to: if pos.horz_rel_to.is_empty() {
+            ObjectRelativeTo::Para
+        } else {
+            ObjectRelativeTo::from_hwpx(&pos.horz_rel_to)
+        },
+        vert_offset: HwpUnit::new(pos.vert_offset).unwrap_or(HwpUnit::ZERO),
+        horz_offset: HwpUnit::new(pos.horz_offset).unwrap_or(HwpUnit::ZERO),
+    })
+}
+
+// ── Footnote / Endnote / TextBox decoding ────────────────────────
+
+/// Decodes an `HxCtrl`'s footnote into a Core `Run`, if present.
+fn decode_footnote(
+    ctrl: &HxCtrl,
+    char_shape_id: CharShapeIndex,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<Option<Run>> {
+    let hx = match &ctrl.foot_note {
+        Some(note) => note,
+        None => return Ok(None),
+    };
+    ctx.enter(super::PathSeg::Footnote);
+    let result = decode_note_paragraphs(hx, depth, ctx);
+    ctx.leave();
+    let paragraphs = result?;
+    Ok(Some(Run {
+        content: RunContent::Control(Box::new(Control::Footnote {
+            inst_id: hx.inst_id.map(hwpforge_core::ObjectId::new),
+            paragraphs,
+        })),
+        char_shape_id,
+    }))
+}
+
+/// Decodes an `HxCtrl`'s endnote into a Core `Run`, if present.
+fn decode_endnote(
+    ctrl: &HxCtrl,
+    char_shape_id: CharShapeIndex,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<Option<Run>> {
+    let hx = match &ctrl.end_note {
+        Some(note) => note,
+        None => return Ok(None),
+    };
+    ctx.enter(super::PathSeg::Endnote);
+    let result = decode_note_paragraphs(hx, depth, ctx);
+    ctx.leave();
+    let paragraphs = result?;
+    Ok(Some(Run {
+        content: RunContent::Control(Box::new(Control::Endnote {
+            inst_id: hx.inst_id.map(hwpforge_core::ObjectId::new),
+            paragraphs,
+        })),
+        char_shape_id,
+    }))
+}
+
+/// Decodes an `HxFootNote` (or `HxEndNote`, same type) sub-list into paragraphs.
+fn decode_note_paragraphs(
+    hx: &HxFootNote,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<Vec<Paragraph>> {
+    // 인코더가 주입한 `[autoNum head run, " " spacer run]` 쌍(번호 머리)은
+    // 표현 산물이라 Core 로 올리지 않는다 — 대칭 드롭으로 `decode∘encode` 가
+    // Core 고정점을 유지한다 (E4 구조 편집기의 NotRoundTripSafe 게이트가
+    // 이 계약을 집행: spacer 만 살아남으면 사이클마다 " " run 이 누적된다).
+    // 한컴 wire 는 autoNum 과 본문 텍스트를 **같은 run** 에 넣으므로(F1 실측)
+    // 이 시그니처에 걸리지 않는다 — 한컴 본문은 있는 그대로 보존.
+    let strip = injected_head_range(&hx.sub_list);
+    decode_sublist_paragraphs_skipping(&hx.sub_list, strip, depth, ctx)
+}
+
+/// 노트 본문 첫 문단에서 인코더 주입 번호-머리 쌍의 위치를 찾는다.
+///
+/// 쌍 시그니처 (인코더 `inject_note_autonum_head` 와 대칭):
+/// run[0] = autoNum(FOOTNOTE/ENDNOTE)-전용 ctrl 만 담은 run (텍스트·개체 없음),
+/// run[1] = 정확히 한 칸 공백(`" "`) 텍스트만 담은 spacer run.
+/// titleMark 첫 run 문단에는 인코더가 주입하지 않으므로 (NoteHeadSkipped
+/// 경고) offset 변형은 없다 — 오탐 범위를 넓히지 않는다 (4차 평결 L-N1).
+fn injected_head_range(sub_list: &HxSubList) -> Option<(usize, usize)> {
+    let first = sub_list.paragraphs.first()?;
+    let [head, spacer, ..] = first.runs.as_slice() else { return None };
+    (is_injected_note_head_run(head) && is_injected_note_spacer_run(spacer)).then_some((0, 2))
+}
+
+/// autoNum(FOOTNOTE/ENDNOTE)-전용 head run 판정 — 다른 payload 가 섞인
+/// run(한컴 fused 형태 포함)은 내용 보존을 위해 해당하지 않는다.
+fn is_injected_note_head_run(run: &HxRun) -> bool {
+    if !run.texts.is_empty() || !hx_run_has_no_objects(run) || run.ctrls.len() != 1 {
+        return false;
+    }
+    let ctrl = &run.ctrls[0];
+    let is_note_autonum = ctrl
+        .auto_num
+        .as_ref()
+        .is_some_and(|an| matches!(an.num_type.as_str(), "FOOTNOTE" | "ENDNOTE"));
+    // autoNum 외 payload(newNum·colPr 등)가 같은 ctrl 에 있으면 드롭 금지.
+    is_note_autonum && *ctrl == HxCtrl { auto_num: ctrl.auto_num.clone(), ..Default::default() }
+}
+
+/// 정확히 한 칸 공백(`" "`)만 담은 spacer run 판정 (인코더 `note_spacer_run`
+/// 방출 형태와 정확 일치 — 그 외 ws-only run 은 내용으로 보존).
+fn is_injected_note_spacer_run(run: &HxRun) -> bool {
+    run.ctrls.is_empty()
+        && hx_run_has_no_objects(run)
+        && run.texts.len() == 1
+        && run.texts[0].text() == " "
+}
+
+/// run 에 텍스트/ctrl 외 개체 payload 가 전혀 없는지 (head/spacer 공용 검사).
+///
+/// 구조 분해로 전 필드를 강제 나열한다 — `HxRun` 에 payload 필드가 추가되면
+/// 여기서 컴파일이 깨져, 새 payload 를 조용히 삼키는 오인 드롭(H-N3 —
+/// `textarts` 누락으로 TextArt 가 head 쌍과 함께 삭제될 뻔한 실사고)을
+/// 구조적으로 방지한다.
+fn hx_run_has_no_objects(run: &HxRun) -> bool {
+    let HxRun {
+        char_pr_id_ref: _,
+        sec_pr,
+        texts: _, // head 는 비어야·spacer 는 " " 하나 — 호출부 별도 검사
+        tables,
+        pictures,
+        ctrls: _, // 호출부 별도 검사 (head = autoNum-전용 1개, spacer = 0개)
+        rects,
+        lines,
+        ellipses,
+        polygons,
+        curves,
+        connect_lines,
+        equations,
+        switches,
+        title_mark,
+        dutmals,
+        composes,
+        containers,
+        textarts,
+        child_order: _, // 순서 메타데이터 — payload 아님
+    } = run;
+    sec_pr.is_none()
+        && title_mark.is_none()
+        && tables.is_empty()
+        && pictures.is_empty()
+        && rects.is_empty()
+        && lines.is_empty()
+        && ellipses.is_empty()
+        && polygons.is_empty()
+        && curves.is_empty()
+        && connect_lines.is_empty()
+        && equations.is_empty()
+        && switches.is_empty()
+        && dutmals.is_empty()
+        && composes.is_empty()
+        && containers.is_empty()
+        && textarts.is_empty()
+}
+
+/// Decodes an `HxCtrl`'s bookmark into a Core `Run`, if present.
+fn decode_bookmark(ctrl: &HxCtrl, char_shape_id: CharShapeIndex) -> Option<Run> {
+    let bm = ctrl.bookmark.as_ref()?;
+    Some(Run {
+        content: RunContent::Control(Box::new(Control::Bookmark {
+            name: bm.name.clone(),
+            bookmark_type: hwpforge_foundation::BookmarkType::Point,
+        })),
+        char_shape_id,
+    })
+}
+
+/// Decodes an `HxCtrl`'s indexmark into a Core `Run`, if present.
+fn decode_indexmark(ctrl: &HxCtrl, char_shape_id: CharShapeIndex) -> Option<Run> {
+    let im = ctrl.indexmark.as_ref()?;
+    Some(Run {
+        content: RunContent::Control(Box::new(Control::IndexMark {
+            primary: im.first_key.clone(),
+            secondary: im.second_key.clone(),
+        })),
+        char_shape_id,
+    })
+}
+
+/// Collects all text content from an `HxRun`'s `<hp:t>` elements.
+///
+/// Used to extract the display text between a fieldBegin and fieldEnd pair.
+/// Extracts named parameter values from an `HxFieldBegin`'s parameters.
+fn get_field_param(fb: &HxFieldBegin, name: &str) -> Option<String> {
+    let params = fb.parameters.as_ref()?;
+    for sp in &params.string_params {
+        if sp.name == name {
+            return Some(sp.value.clone());
+        }
+    }
+    for ip in &params.integer_params {
+        if ip.name == name {
+            return Some(ip.value.clone());
+        }
+    }
+    for bp in &params.boolean_params {
+        if bp.name == name {
+            return Some(bp.value.clone());
+        }
+    }
+    None
+}
+
+// Hancom stores ClickHere help in the length-prefixed Command string rather
+// than necessarily providing a separate HelpState parameter. Use UTF-16 unit
+// offsets so supplementary characters and colons inside either value survive.
+fn clickhere_command_values(command: &str) -> Option<(String, String)> {
+    const LIMIT: usize = 32 * 1024;
+    let units: Vec<u16> = command.encode_utf16().take(LIMIT + 1).collect();
+    if units.len() > LIMIT { return None; }
+    fn literal(units: &[u16], at: &mut usize, text: &str) -> Option<()> {
+        let expected: Vec<u16> = text.encode_utf16().collect();
+        let end = at.checked_add(expected.len())?;
+        if units.get(*at..end)? != expected { return None; }
+        *at = end; Some(())
+    }
+    fn number(units: &[u16], at: &mut usize) -> Option<usize> {
+        let start = *at; let mut n = 0usize;
+        while let Some(&u) = units.get(*at) {
+            *at += 1;
+            if u == b':' as u16 { return (*at > start + 1).then_some(n); }
+            if !(b'0' as u16..=b'9' as u16).contains(&u) { return None; }
+            n = n.checked_mul(10)?.checked_add((u - b'0' as u16) as usize)?;
+        }
+        None
+    }
+    fn value(units: &[u16], at: &mut usize) -> Option<String> {
+        let len = number(units, at)?;
+        let end = at.checked_add(len)?;
+        let result = String::from_utf16(units.get(*at..end)?).ok()?;
+        *at = end; Some(result)
+    }
+    let mut at = 0;
+    literal(&units, &mut at, "Clickhere:set:")?;
+    let declared = number(&units, &mut at)?;
+    if units.len().checked_sub(at)?.checked_sub(1)? != declared { return None; }
+    literal(&units, &mut at, "Direction:wstring:")?;
+    let hint = value(&units, &mut at)?;
+    literal(&units, &mut at, " HelpState:wstring:")?;
+    let help = value(&units, &mut at)?;
+    literal(&units, &mut at, "  ")?;
+    if at != units.len() { return None; }
+    Some((hint, help))
+}
+
+/// Decodes a fieldBegin into the appropriate Core `Control`, using the run's text as display text.
+///
+/// Returns `None` for unrecognized field types.
+fn decode_field_control(
+    fb: &HxFieldBegin,
+    text: &str,
+    char_shape_id: CharShapeIndex,
+    depth: usize,
+    unambiguous_body: bool,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<Option<Run>> {
+    let control = match fb.field_type.as_str() {
+        "HYPERLINK" => {
+            let url = get_field_param(fb, "Path").unwrap_or_default();
+            Control::Hyperlink { text: text.to_string(), url }
+        }
+        "BOOKMARK" => Control::Bookmark {
+            name: fb.name.clone(),
+            bookmark_type: hwpforge_foundation::BookmarkType::SpanStart,
+        },
+        "CLICK_HERE" | "DATE" | "TIME" | "PAGE_NUM" | "DOC_SUMMARY" | "USER_INFO" => {
+            let ft = fb.field_type.parse::<hwpforge_foundation::FieldType>().unwrap_or_default();
+            // #120/#136: round-trip the cached body value. ClickHere 의 본문
+            // `<hp:t>` 는 사용자가 채운 값이다 — 미채움 상태에서는 본문 ==
+            // Direction 힌트이고, 인코더가 이를 그대로 방출하므로 verbatim
+            // carry 가 byte-중립이다 (encoder/section/field.rs).
+            //
+            // 단, ClickHere 는 patch 텍스트 슬롯과 짝을 이루므로(semantic
+            // 게이트 = display_text 비어있지 않음, patch.rs) 본문 귀속이
+            // 무모호할 때(`unambiguous_body`)만 carry 한다 — 모호하면
+            // 라벨 텍스트를 값으로 오귀속하는 대신 미채움으로 다운그레이드.
+            // DATE/TIME 류 캐시 값은 슬롯이 없으므로 종전대로 연결 carry.
+            let display_text =
+                if unambiguous_body || !matches!(ft, hwpforge_foundation::FieldType::ClickHere) {
+                    text.to_string()
+                } else {
+                    String::new()
+                };
+            let hint = get_field_param(fb, "Direction");
+            let command_help = if matches!(ft, hwpforge_foundation::FieldType::ClickHere) {
+                get_field_param(fb, "Command").and_then(|cmd| clickhere_command_values(&cmd))
+                    .and_then(|(command_hint, help)| {
+                        if hint.as_deref().unwrap_or("") == command_hint && !help.is_empty() { Some(help) } else { None }
+                    })
+            } else { None };
+            Control::Field {
+                field_type: ft,
+                hint_text: hint,
+                help_text: get_field_param(fb, "HelpState").or(command_help),
+                name: Some(fb.name.clone()).filter(|s| !s.is_empty()),
+                display_text,
+            }
+        }
+        "SUMMERY" => {
+            // 한글 uses type="SUMMERY" (typo for Summary) for SUMMERY auto-fields.
+            // Map Command $token to semantic FieldType (Wave 12n). Unknown tokens
+            // are preserved verbatim as Control::UnknownSummary. #120/#136: the
+            // run's body text is the cached resolved value — round-trip it.
+            let cmd = get_field_param(fb, "Command").unwrap_or_default();
+            match hwpforge_foundation::FieldType::from_summary_token(&cmd) {
+                Some(ft) => Control::Field {
+                    field_type: ft,
+                    hint_text: None,
+                    help_text: None,
+                    name: Some(fb.name.clone()).filter(|s| !s.is_empty()),
+                    display_text: text.to_string(),
+                },
+                None => Control::UnknownSummary { token: cmd, display_text: text.to_string() },
+            }
+        }
+        "FORMULA" => {
+            let invalid = || HwpxError::InvalidStructure { detail: "unsupported or malformed formula field".into() };
+            let params = fb.parameters.as_ref().ok_or_else(invalid)?;
+            let expected = ["Command", "Formula", "LastResult", "ResultFormat"];
+            let mut names: Vec<&str> = params.string_params.iter().map(|p| p.name.as_str()).collect();
+            names.sort_unstable();
+            if !unambiguous_body || fb.fieldid != "627469685" || !fb.name.is_empty()
+                || fb.editable != "0" || fb.dirty != "0" || fb.zorder != "-1" || !fb.meta_tag.is_empty()
+                || fb.sub_list.is_some() || params.cnt != 5 || !params.name.is_empty()
+                || !params.boolean_params.is_empty() || params.integer_params.len() != 1
+                || params.integer_params[0].name != "Prop" || params.integer_params[0].value != "8"
+                || names != expected {
+                return Err(invalid());
+            }
+            let begin_id = fb.id.parse::<u32>().map_err(|_| invalid())?;
+            let command = get_field_param(fb, "Command").ok_or_else(invalid)?;
+            let formula = get_field_param(fb, "Formula").ok_or_else(invalid)?;
+            let result_format = get_field_param(fb, "ResultFormat").ok_or_else(invalid)?;
+            let last_result = get_field_param(fb, "LastResult").ok_or_else(invalid)?;
+            let values = crate::formula_field::FormulaXmlValues { command: &command, formula: &formula, result_format: &result_format, last_result: &last_result, display_text: text };
+            crate::formula_field::encode_formula_run(&values, 0, begin_id).map_err(|_| invalid())?;
+            Control::FormulaField { command, formula, result_format, last_result, display_text: text.to_string(), begin_id }
+        }
+        "PATH" => {
+            // Wave 12n Step 6 — Hancom-native `<hp:fieldBegin type="PATH">` carries
+            // the path/file-name format code in the `Format` parameter (NOT
+            // `Property` like SUMMERY). Round-trips back to `Control::PathField`.
+            // Falls back to the raw Command string via
+            // `PathFieldCommand::Unknown` for any non-canonical token. #120/#136:
+            // the run's body text is the cached resolved path — round-trip it.
+            let cmd = get_field_param(fb, "Format")
+                .or_else(|| get_field_param(fb, "Command"))
+                .unwrap_or_default();
+            Control::PathField {
+                command: hwpforge_core::control::PathFieldCommand::from_wire(&cmd),
+                display_text: text.to_string(),
+            }
+        }
+        "CROSSREF" => {
+            // E6 Wave 0 fix: RefPath wire is wrapped in a `?…;` envelope
+            // (`?#<instId>;` / `?<name>;` — the same form the encoder
+            // emits). Unwrap exactly one leading `?` and one trailing `;`
+            // (tolerant when absent) BEFORE boundary-decoding. The old
+            // `trim_start_matches("?#")` only handled the literal `?#`
+            // prefix and never the `;` terminator, so Object lifting never
+            // fired and every decode→encode cycle accumulated `?`/`;`.
+            //
+            // Known normalizations (review L3, Core semantics preserved):
+            // - a bookmark NAME that itself starts with `#` or ends with
+            //   `;` is indistinguishable from envelope/anchor decoration
+            //   and re-encodes without it (`?#foo;` → `?foo;`);
+            // - files corrupted by the old accumulating bug (`??…;;`)
+            //   stabilize after one unwrap per decode but are NOT healed
+            //   back to a clean Object/Name form.
+            let target_str = get_field_param(fb, "RefPath")
+                .map(|p| {
+                    let s = p.as_str();
+                    let s = s.strip_prefix('?').unwrap_or(s);
+                    let s = s.strip_suffix(';').unwrap_or(s);
+                    s.to_string()
+                })
+                .unwrap_or_default();
+            let rt = get_field_param(fb, "RefType")
+                .and_then(|s| s.parse::<hwpforge_foundation::RefType>().ok())
+                .unwrap_or_default();
+            let ct = get_field_param(fb, "RefContentType")
+                .and_then(|s| s.parse::<hwpforge_foundation::RefContentType>().ok())
+                .unwrap_or_default();
+            let hl = get_field_param(fb, "RefHyperLink").map(|s| s == "true").unwrap_or(false);
+            // Wave 12m Phase 2 Step 4: boundary-decode the parsed target.
+            // For Bookmark refs (ref_type == Bookmark) treat the path as
+            // a name; otherwise look for `#<u64>` and lift to SystemId.
+            // Failure preserves Raw so caller still sees the wire value.
+            let target = if matches!(rt, hwpforge_foundation::RefType::Bookmark) {
+                // Bookmark refpaths may carry an anchor-style `#` before the
+                // name (`?#mybook`) — tolerate and strip it.
+                hwpforge_core::control::RefTarget::Name(
+                    target_str.strip_prefix('#').unwrap_or(&target_str).to_string(),
+                )
+            } else if let Some(rest) = target_str.strip_prefix('#') {
+                if let Ok(id) = rest.parse::<u64>() {
+                    hwpforge_core::control::RefTarget::Object(hwpforge_core::ObjectId::new(id))
+                } else {
+                    hwpforge_core::control::RefTarget::Raw(target_str.clone())
+                }
+            } else {
+                hwpforge_core::control::RefTarget::Raw(target_str.clone())
+            };
+            // Display text capture from fieldBegin/fieldEnd body siblings
+            // is a follow-up. HWPX-native decode currently leaves it
+            // empty; the HWPX encoder falls back to target.as_display()
+            // for an empty display_text so round-trip stays readable.
+            Control::CrossRef {
+                target,
+                ref_type: rt,
+                content_type: ct,
+                as_hyperlink: hl,
+                display_text: String::new(),
+            }
+        }
+        "MEMO" => {
+            // Memo body is in subList inside fieldBegin
+            let content = if let Some(sub_list) = &fb.sub_list {
+                ctx.enter(super::PathSeg::Memo);
+                let result = decode_sublist_paragraphs(sub_list, depth, ctx);
+                ctx.leave();
+                result?
+            } else {
+                Vec::new()
+            };
+            Control::Memo {
+                content,
+                anchor_runs: Vec::new(),
+                metadata: hwpforge_core::MemoMetadata::default(),
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Run { content: RunContent::Control(Box::new(control)), char_shape_id }))
+}
+
+// Shape decode functions (decode_textbox, decode_line, decode_ellipse, decode_polygon)
+// are defined in `super::shapes`.
+use super::shapes::{
+    decode_arc, decode_connect_line, decode_container, decode_curve, decode_ellipse, decode_line,
+    decode_polygon, decode_textart, decode_textbox,
+};
+
+/// Decodes an `HxEquation` into a Core `Run` with `Control::Equation`.
+///
+/// Equations have no shape common block and no recursive sub-content,
+/// so no `depth` parameter is needed.
+fn decode_equation(eq: &HxEquation, char_shape_id: CharShapeIndex) -> HwpxResult<Run> {
+    let script = eq.script.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+
+    let (width, height) = eq
+        .sz
+        .as_ref()
+        .map(|sz| {
+            (
+                HwpUnit::new(sz.width).unwrap_or(HwpUnit::ZERO),
+                HwpUnit::new(sz.height).unwrap_or(HwpUnit::ZERO),
+            )
+        })
+        .unwrap_or((HwpUnit::ZERO, HwpUnit::ZERO));
+
+    Ok(Run {
+        content: RunContent::Control(Box::new(Control::Equation {
+            script,
+            width,
+            height,
+            base_line: eq.base_line,
+            text_color: parse_hex_color(&eq.text_color).unwrap_or(Color::BLACK),
+            // Same cleaning as the encoder, so a no-op round trip stays one.
+            font: crate::wire_xml::clean_font_name(&eq.font),
+            inst_id: None,
+        })),
+        char_shape_id,
+    })
+}
+
+/// Decodes an `HxDutmal` into a Core `Run` with `Control::Dutmal`.
+fn decode_dutmal(dutmal: &HxDutmal, char_shape_id: CharShapeIndex) -> Run {
+    let position = match dutmal.pos_type.as_str() {
+        "BOTTOM" => DutmalPosition::Bottom,
+        "RIGHT" => DutmalPosition::Right,
+        "LEFT" => DutmalPosition::Left,
+        _ => DutmalPosition::Top,
+    };
+    let align = match dutmal.align.as_str() {
+        "LEFT" => DutmalAlign::Left,
+        "RIGHT" => DutmalAlign::Right,
+        _ => DutmalAlign::Center,
+    };
+    Run {
+        content: RunContent::Control(Box::new(Control::Dutmal {
+            main_text: dutmal.main_text.clone(),
+            sub_text: dutmal.sub_text.clone(),
+            position,
+            sz_ratio: dutmal.sz_ratio,
+            align,
+            metadata: {
+                let mut m = hwpforge_core::DutmalMetadata::default();
+                m.option = dutmal.option;
+                m
+            },
+        })),
+        char_shape_id,
+    }
+}
+
+/// Decodes an `HxCompose` into a Core `Run` with `Control::Compose`.
+///
+/// Carries all 10 `<hp:charPr prIDRef="N"/>` references verbatim so a
+/// `HWPX → Core → HWPX` round-trip preserves which slots have actual
+/// overrides vs. the `u32::MAX` "no override" sentinel.
+fn decode_compose(compose: &HxCompose, char_shape_id: CharShapeIndex) -> Run {
+    Run {
+        content: RunContent::Control(Box::new(Control::Compose {
+            compose_text: compose.compose_text.clone(),
+            circle_type: compose.circle_type.clone(),
+            char_sz: compose.char_sz,
+            compose_type: compose.compose_type.clone(),
+            char_pr_ids: compose.char_prs.iter().map(|cp| cp.pr_id_ref).collect(),
+        })),
+        char_shape_id,
+    }
+}
+
+/// Decodes an `HxChart` into a Core `Run` with `Control::Chart`.
+///
+/// Looks up the chart's OOXML XML by `chartIDRef` and parses it into
+/// structured chart data. Returns `None` if the chart XML is not found.
+fn decode_chart(
+    hx: &HxChart,
+    char_shape_id: CharShapeIndex,
+    chart_xmls: &HashMap<String, String>,
+) -> HwpxResult<Option<Run>> {
+    let chart_xml = match chart_xmls.get(&hx.chart_id_ref) {
+        Some(xml) => xml,
+        None => return Ok(None),
+    };
+
+    let parsed = super::chart::parse_chart_xml(chart_xml)?;
+
+    let (width, height) = hx
+        .sz
+        .as_ref()
+        .map(|sz| {
+            (
+                HwpUnit::new(sz.width).unwrap_or(HwpUnit::ZERO),
+                HwpUnit::new(sz.height).unwrap_or(HwpUnit::ZERO),
+            )
+        })
+        .unwrap_or((HwpUnit::ZERO, HwpUnit::ZERO));
+
+    Ok(Some(Run {
+        content: RunContent::Control(Box::new(Control::Chart {
+            chart_type: parsed.chart_type,
+            data: parsed.data,
+            width,
+            height,
+            title: parsed.title,
+            legend: parsed.legend,
+            grouping: parsed.grouping,
+            bar_shape: parsed.bar_shape,
+            explosion: parsed.explosion,
+            of_pie_type: parsed.of_pie_type,
+            radar_style: parsed.radar_style,
+            wireframe: parsed.wireframe,
+            bubble_3d: parsed.bubble_3d,
+            scatter_style: parsed.scatter_style,
+            show_markers: parsed.show_markers,
+            stock_variant: parsed.stock_variant,
+        })),
+        char_shape_id,
+    }))
+}
+
+/// Parses a `#RRGGBB` hex string into a [`Color`].
+pub(crate) fn parse_hex_color(s: &str) -> Option<Color> {
+    parse_hex_color_raw(s)
+}
+
+/// Converts paragraphs from an `HxSubList` into Core `Paragraph`s.
+///
+/// Reuses [`convert_paragraph`] at `depth + 1` to track nesting.
+pub(crate) fn decode_sublist_paragraphs(
+    sub_list: &HxSubList,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<Vec<Paragraph>> {
+    decode_sublist_paragraphs_skipping(sub_list, None, depth, ctx)
+}
+
+/// [`decode_sublist_paragraphs`] + 첫 문단의 run 구간 `(offset, count)` 생략.
+///
+/// 주입 번호-머리 쌍 드롭 전용 — subtree 전체 clone(중첩 note 에서 중첩
+/// clone, M-N4 메모리 증폭) 대신 첫 문단만 재구성한다.
+fn decode_sublist_paragraphs_skipping(
+    sub_list: &HxSubList,
+    strip_first: Option<(usize, usize)>,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<Vec<Paragraph>> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(HwpxError::InvalidStructure {
+            detail: format!(
+                "sublist nesting depth {} exceeds limit of {}",
+                depth, MAX_NESTING_DEPTH
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(sub_list.paragraphs.len());
+    for (i, hx_para) in sub_list.paragraphs.iter().enumerate() {
+        ctx.enter(super::PathSeg::NestedParagraph(i));
+        let result = if i == 0 && strip_first.is_some() {
+            let (at, count) = strip_first.unwrap_or_default();
+            let mut trimmed = hx_para.clone();
+            trimmed.runs.drain(at..at + count);
+            convert_paragraph(&trimmed, false, depth + 1, ctx)
+        } else {
+            convert_paragraph(hx_para, false, depth + 1, ctx)
+        };
+        ctx.leave();
+        let (para, _) = result?;
+        out.push(para);
+    }
+    Ok(out)
+}
+
+/// Converts an `HxCaption` into a Core `Caption`.
+///
+/// Parses side, gap, optional width, and paragraph content from the schema type.
+pub(crate) fn convert_hx_caption(
+    hx: &HxCaption,
+    depth: usize,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<Caption> {
+    let side = match hx.side.as_str() {
+        "RIGHT" => CaptionSide::Right,
+        "TOP" => CaptionSide::Top,
+        "BOTTOM" => CaptionSide::Bottom,
+        // LEFT is default per schema default_caption_side()
+        _ => CaptionSide::Left,
+    };
+
+    let width =
+        if hx.width > 0 { Some(HwpUnit::new(hx.width).unwrap_or(HwpUnit::ZERO)) } else { None };
+
+    let gap = HwpUnit::new(hx.gap).unwrap_or(HwpUnit::new(850).unwrap());
+
+    ctx.enter(super::PathSeg::Caption);
+    let result = decode_sublist_paragraphs(&hx.sub_list, depth, ctx);
+    ctx.leave();
+    let paragraphs = result?;
+
+    Ok(Caption { side, width, gap, paragraphs })
+}
+
+/// Guesses image format from the file reference name.
+fn guess_image_format(name: &str) -> ImageFormat {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        ImageFormat::Png
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        ImageFormat::Jpeg
+    } else if lower.ends_with(".gif") {
+        ImageFormat::Gif
+    } else if lower.ends_with(".bmp") {
+        ImageFormat::Bmp
+    } else if lower.ends_with(".wmf") {
+        ImageFormat::Wmf
+    } else if lower.ends_with(".emf") {
+        ImageFormat::Emf
+    } else {
+        ImageFormat::Unknown(name.to_string())
+    }
+}
+
+/// Extracts `PageSettings` from an `HxSecPr`.
+fn extract_page_settings(sec_pr: &crate::schema::section::HxSecPr) -> Option<PageSettings> {
+    use hwpforge_foundation::GutterType;
+
+    let page_pr = sec_pr.page_pr.as_ref()?;
+
+    let width = HwpUnit::new(page_pr.width).unwrap_or_else(|_| {
+        // A4 width default
+        HwpUnit::new(59528).unwrap_or(HwpUnit::ZERO)
+    });
+    let height = HwpUnit::new(page_pr.height).unwrap_or_else(|_| {
+        // A4 height default
+        HwpUnit::new(84188).unwrap_or(HwpUnit::ZERO)
+    });
+
+    let m = page_pr.margin.as_ref();
+    let margin_left = m.and_then(|m| HwpUnit::new(m.left).ok()).unwrap_or(HwpUnit::ZERO);
+    let margin_right = m.and_then(|m| HwpUnit::new(m.right).ok()).unwrap_or(HwpUnit::ZERO);
+    let margin_top = m.and_then(|m| HwpUnit::new(m.top).ok()).unwrap_or(HwpUnit::ZERO);
+    let margin_bottom = m.and_then(|m| HwpUnit::new(m.bottom).ok()).unwrap_or(HwpUnit::ZERO);
+    let header_margin = m.and_then(|m| HwpUnit::new(m.header).ok()).unwrap_or(HwpUnit::ZERO);
+    let footer_margin = m.and_then(|m| HwpUnit::new(m.footer).ok()).unwrap_or(HwpUnit::ZERO);
+    let gutter = m.and_then(|m| HwpUnit::new(m.gutter).ok()).unwrap_or(HwpUnit::ZERO);
+
+    let gutter_type = match page_pr.gutter_type.as_str() {
+        "LEFT_RIGHT" => GutterType::LeftRight,
+        "TOP_ONLY" => GutterType::TopOnly,
+        "TOP_BOTTOM" => GutterType::TopBottom,
+        _ => GutterType::LeftOnly,
+    };
+
+    // No HWPX attribute exists for mirror_margins.
+    let mirror_margins = false;
+
+    // 한글 실제 동작: WIDELY=portrait (세로), NARROWLY=landscape (가로)
+    // KS X 6101 스펙과 반대! (gotcha #3: landscape 값 반전)
+    let landscape = page_pr.landscape == "NARROWLY";
+
+    Some(PageSettings {
+        width,
+        height,
+        margin_left,
+        margin_right,
+        margin_top,
+        margin_bottom,
+        header_margin,
+        footer_margin,
+        gutter,
+        gutter_type,
+        mirror_margins,
+        landscape,
+    })
+}
+
+/// Extracts [`Visibility`] from an `HxSecPr`.
+fn extract_visibility(
+    sec_pr: &crate::schema::section::HxSecPr,
+) -> Option<hwpforge_core::section::Visibility> {
+    use hwpforge_foundation::ShowMode;
+
+    let hx = sec_pr.visibility.as_ref()?;
+
+    let parse_show_mode = |s: &str| -> ShowMode {
+        match s {
+            "HIDE_ALL" => ShowMode::HideAll,
+            "SHOW_ODD" => ShowMode::ShowOdd,
+            "SHOW_EVEN" => ShowMode::ShowEven,
+            _ => ShowMode::ShowAll,
+        }
+    };
+
+    Some(hwpforge_core::section::Visibility {
+        hide_first_header: hx.hide_first_header != 0,
+        hide_first_footer: hx.hide_first_footer != 0,
+        hide_first_master_page: hx.hide_first_master_page != 0,
+        hide_first_page_num: hx.hide_first_page_num != 0,
+        hide_first_empty_line: hx.hide_first_empty_line != 0,
+        show_line_number: hx.show_line_number != 0,
+        border: parse_show_mode(&hx.border),
+        fill: parse_show_mode(&hx.fill),
+    })
+}
+
+/// Extracts [`LineNumberShape`] from an `HxSecPr`.
+fn extract_line_number_shape(
+    sec_pr: &crate::schema::section::HxSecPr,
+) -> Option<hwpforge_core::section::LineNumberShape> {
+    let hx = sec_pr.line_number_shape.as_ref()?;
+
+    // restart_type: CONTINUOUS=0, PAGE=1, SECTION=2
+    let restart_type = match hx.restart_type.as_str() {
+        "PAGE" | "1" => 1,
+        "SECTION" | "2" => 2,
+        _ => 0, // CONTINUOUS
+    };
+
+    Some(hwpforge_core::section::LineNumberShape {
+        restart_type,
+        count_by: hx.count_by,
+        distance: HwpUnit::new(hx.distance).unwrap_or(HwpUnit::ZERO),
+        start_number: hx.start_number,
+    })
+}
+
+/// 비지원 각주/미주 번호 정책을 경고한다 (무음 정규화 방지).
+///
+/// 인코더는 `<hp:footNotePr>/<hp:endNotePr>` 를 한컴 기본
+/// (`type="CONTINUOUS"`) 고정값으로 재생성한다 — Core 에 정책을 나를 자리가
+/// 아직 없기 때문 (typed 승격 = public surface, 계획 문서 §7d HITL). 그
+/// 사이 `ON_SECTION` 등 비기본 정책 문서는 재인코드에서 정책이 바뀌므로,
+/// 디코드 시점에 warning-first 로 표면화한다.
+fn warn_unsupported_note_policy(
+    sec_pr: &crate::schema::section::HxSecPr,
+    warnings: &mut Vec<super::DecodeWarning>,
+) {
+    for (pr, attribute) in [
+        (&sec_pr.foot_note_pr, "hp:footNotePr/hp:numbering@type"),
+        (&sec_pr.end_note_pr, "hp:endNotePr/hp:numbering@type"),
+    ] {
+        let Some(policy) = pr.as_ref().and_then(|p| p.numbering.as_ref()) else { continue };
+        // 결측(None) = 기본 적용·정상. 명시된 값은 빈 문자열 포함 전부
+        // 대조한다 — explicit `type=""` 로 경고를 우회할 수 없다 (4차 Low).
+        if let Some(t) = policy.policy_type.as_deref() {
+            if t != "CONTINUOUS" {
+                warnings.push(super::DecodeWarning::UnknownEnumValue {
+                    attribute,
+                    raw: t.to_string(),
+                    fallback: "CONTINUOUS",
+                });
+            }
+        }
+    }
+}
+
+/// Extracts [`BeginNum`] from an `HxSecPr`'s `<hp:startNum>` element.
+fn extract_begin_num(
+    sec_pr: &crate::schema::section::HxSecPr,
+    warnings: &mut Vec<super::DecodeWarning>,
+) -> Option<hwpforge_core::section::BeginNum> {
+    let sn = sec_pr.start_num.as_ref()?;
+    Some(hwpforge_core::section::BeginNum {
+        page: sn.page,
+        pic: sn.pic,
+        tbl: sn.tbl,
+        equation: sn.equation,
+        footnote: 1,
+        endnote: 1,
+        page_starts_on: parse_page_starts_on(&sn.page_starts_on, warnings),
+    })
+}
+
+/// Parses an HWPX `pageStartsOn` string into [`PageStartsOn`].
+///
+/// 빈 문자열(속성 결측) = `Both` (스펙 기본, 경고 없음). 미지 값은
+/// `Both` 폴백 + 경고 표면화 (W5-α M4).
+fn parse_page_starts_on(
+    s: &str,
+    warnings: &mut Vec<super::DecodeWarning>,
+) -> hwpforge_core::section::PageStartsOn {
+    use hwpforge_core::section::PageStartsOn;
+    match s {
+        "" | "BOTH" | "Both" | "both" => PageStartsOn::Both,
+        "EVEN" | "Even" | "even" => PageStartsOn::Even,
+        "ODD" | "Odd" | "odd" => PageStartsOn::Odd,
+        _ => {
+            warnings.push(super::DecodeWarning::UnknownEnumValue {
+                attribute: "hp:startNum@pageStartsOn",
+                raw: s.to_string(),
+                fallback: "BOTH",
+            });
+            PageStartsOn::Both
+        }
+    }
+}
+
+/// Extracts [`PageBorderFillEntry`] list from an `HxSecPr`.
+fn extract_page_border_fills(
+    sec_pr: &crate::schema::section::HxSecPr,
+) -> Option<Vec<hwpforge_core::section::PageBorderFillEntry>> {
+    if sec_pr.page_border_fills.is_empty() {
+        return None;
+    }
+
+    let entries = sec_pr
+        .page_border_fills
+        .iter()
+        .map(|hx| {
+            let offset = hx.offset.as_ref().map_or(
+                hwpforge_core::section::PageBorderFillEntry::default().offset,
+                |o| {
+                    [
+                        HwpUnit::new(o.left).unwrap_or(HwpUnit::ZERO),
+                        HwpUnit::new(o.right).unwrap_or(HwpUnit::ZERO),
+                        HwpUnit::new(o.top).unwrap_or(HwpUnit::ZERO),
+                        HwpUnit::new(o.bottom).unwrap_or(HwpUnit::ZERO),
+                    ]
+                },
+            );
+
+            hwpforge_core::section::PageBorderFillEntry {
+                apply_type: hx.apply_type.clone(),
+                border_fill_id: hx.border_fill_id,
+                text_border: if hx.text_border.is_empty() {
+                    "PAPER".to_string()
+                } else {
+                    hx.text_border.clone()
+                },
+                header_inside: hx.header_inside != 0,
+                footer_inside: hx.footer_inside != 0,
+                fill_area: if hx.fill_area.is_empty() {
+                    "PAPER".to_string()
+                } else {
+                    hx.fill_area.clone()
+                },
+                offset,
+            }
+        })
+        .collect();
+
+    Some(entries)
+}
+
+// ── Ctrl conversion helpers ──────────────────────────────────────
+
+/// Extracts [`ColumnSettings`] from an `HxCtrl`'s `colPr` element, if present.
+///
+/// Returns `None` if the ctrl has no `colPr` or if `colCount <= 1`
+/// (single-column is represented as `column_settings: None` on Section).
+fn convert_ctrl_column_settings(ctrl: &HxCtrl) -> Option<ColumnSettings> {
+    let col_pr = ctrl.col_pr.as_ref()?;
+
+    // Single column (colCount=0 or 1) → None (default layout)
+    if col_pr.col_count <= 1 {
+        return None;
+    }
+
+    let column_type = match col_pr.col_type.as_str() {
+        "PARALLEL" => ColumnType::Parallel,
+        _ => ColumnType::Newspaper, // default
+    };
+
+    let layout = match col_pr.layout.as_str() {
+        "RIGHT" => ColumnLayoutMode::Right,
+        "MIRROR" => ColumnLayoutMode::Mirror,
+        _ => ColumnLayoutMode::Left, // default
+    };
+
+    let columns = if col_pr.same_sz == 1 || col_pr.columns.is_empty() {
+        // Equal-width columns: build from col_count + same_gap
+        let gap = HwpUnit::new(col_pr.same_gap).unwrap_or(HwpUnit::ZERO);
+        (0..col_pr.col_count)
+            .map(|i| ColumnDef {
+                width: HwpUnit::ZERO, // 한글 calculates actual widths
+                gap: if i < col_pr.col_count - 1 { gap } else { HwpUnit::ZERO },
+            })
+            .collect()
+    } else {
+        // Variable-width columns: read from <hp:col> children
+        col_pr
+            .columns
+            .iter()
+            .map(|c| ColumnDef {
+                width: HwpUnit::new(c.width).unwrap_or(HwpUnit::ZERO),
+                gap: HwpUnit::new(c.gap).unwrap_or(HwpUnit::ZERO),
+            })
+            .collect()
+    };
+
+    let col_line = col_pr.col_line.as_ref().map(|cl| ColumnLine {
+        line_type: col_line_type_from_hwpx(&cl.line_type),
+        width: parse_mm_width(&cl.width),
+        color: parse_hex_color(&cl.color).unwrap_or(Color::BLACK),
+    });
+
+    Some(ColumnSettings { column_type, layout_mode: layout, columns, col_line })
+}
+
+/// Maps a HWPX `colLine`/border `LineType2` wire string (UPPER_SNAKE) back to a
+/// Core [`BorderLineType`]. Unknown values fall back to `Solid`.
+fn col_line_type_from_hwpx(s: &str) -> BorderLineType {
+    match s {
+        "NONE" => BorderLineType::None,
+        "DASH" => BorderLineType::Dash,
+        "DOT" => BorderLineType::Dot,
+        "DASH_DOT" => BorderLineType::DashDot,
+        "DASH_DOT_DOT" => BorderLineType::DashDotDot,
+        "LONG_DASH" => BorderLineType::LongDash,
+        "DOUBLE_SLIM" => BorderLineType::DoubleSlim,
+        _ => BorderLineType::Solid,
+    }
+}
+
+/// Parses an HWPX width string in millimetres (e.g. `"0.7 mm"`) into a
+/// [`HwpUnit`]. Returns [`HwpUnit::ZERO`] for unparseable input.
+fn parse_mm_width(s: &str) -> HwpUnit {
+    let num = s.trim().trim_end_matches("mm").trim();
+    num.parse::<f64>().ok().and_then(|mm| HwpUnit::from_mm(mm).ok()).unwrap_or(HwpUnit::ZERO)
+}
+
+/// Extracts a [`HeaderFooter`] from an `HxCtrl`'s header element, if present.
+///
+/// # Errors
+///
+/// 머리말 내부 문단 변환 실패를 전파한다 (W5-α C1 — `filter_map` 무음
+/// 삼킴은 캐시·본문 소실을 숨겼다).
+fn convert_ctrl_header(ctrl: &HxCtrl, ctx: &mut DecodeCtx) -> HwpxResult<Option<HeaderFooter>> {
+    ctrl.header
+        .as_ref()
+        .map(|hx| convert_header_footer(hx, "hp:header@applyPageType", ctx))
+        .transpose()
+}
+
+/// Extracts a [`HeaderFooter`] from an `HxCtrl`'s footer element, if present.
+///
+/// # Errors
+///
+/// 꼬리말 내부 문단 변환 실패를 전파한다 (`convert_ctrl_header` 참조).
+fn convert_ctrl_footer(ctrl: &HxCtrl, ctx: &mut DecodeCtx) -> HwpxResult<Option<HeaderFooter>> {
+    ctrl.footer
+        .as_ref()
+        .map(|hx| convert_header_footer(hx, "hp:footer@applyPageType", ctx))
+        .transpose()
+}
+
+/// Converts an `HxHeaderFooter` into a Core [`HeaderFooter`].
+///
+/// # Errors
+///
+/// 내부 문단 변환 실패를 전파한다 — 머리말 문단이 조용히 사라지면
+/// 렌더/왕복이 결손을 인지할 수 없다 (fail-open 금지).
+fn convert_header_footer(
+    hx: &HxHeaderFooter,
+    attribute: &'static str,
+    ctx: &mut DecodeCtx,
+) -> HwpxResult<HeaderFooter> {
+    let apply_page_type = parse_apply_page_type(&hx.apply_page_type, attribute, &mut ctx.warnings);
+
+    let hf = if let Some(sub_list) = &hx.sub_list {
+        let mut paragraphs = Vec::with_capacity(sub_list.paragraphs.len());
+        for (i, hx_para) in sub_list.paragraphs.iter().enumerate() {
+            ctx.enter(super::PathSeg::NestedParagraph(i));
+            let result = convert_paragraph(hx_para, false, 0, ctx);
+            ctx.leave();
+            let (para, _) = result?;
+            paragraphs.push(para);
+        }
+        let mut hf = HeaderFooter::new(paragraphs, apply_page_type);
+        // W5-α H1: 컨테이너 기하 승격 — 밴드 재생(R6)의 필수 입력.
+        hf.vert_align = parse_vert_align(&sub_list.vert_align, &mut ctx.warnings);
+        hf.text_width =
+            HwpUnit::new(i32::try_from(sub_list.text_width).unwrap_or(0)).unwrap_or(HwpUnit::ZERO);
+        hf.text_height =
+            HwpUnit::new(i32::try_from(sub_list.text_height).unwrap_or(0)).unwrap_or(HwpUnit::ZERO);
+        hf
+    } else {
+        HeaderFooter::new(Vec::new(), apply_page_type)
+    };
+    Ok(hf)
+}
+
+/// Parses an HWPX `vertAlign` string into [`hwpforge_foundation::VerticalAlign`].
+///
+/// 결측(빈 문자열) = `Top` (기본, 경고 없음). 미지 값 = `Top` 폴백 + 경고.
+fn parse_vert_align(
+    s: &str,
+    warnings: &mut Vec<super::DecodeWarning>,
+) -> hwpforge_foundation::VerticalAlign {
+    use hwpforge_foundation::VerticalAlign;
+    match s {
+        "" | "TOP" => VerticalAlign::Top,
+        "CENTER" => VerticalAlign::Center,
+        "BOTTOM" => VerticalAlign::Bottom,
+        _ => {
+            warnings.push(super::DecodeWarning::UnknownEnumValue {
+                attribute: "hp:subList@vertAlign",
+                raw: s.to_string(),
+                fallback: "TOP",
+            });
+            VerticalAlign::Top
+        }
+    }
+}
+
+/// Extracts a [`PageNumber`] from an `HxCtrl`'s page_num element, if present.
+fn convert_ctrl_page_number(
+    ctrl: &HxCtrl,
+    warnings: &mut Vec<super::DecodeWarning>,
+) -> Option<PageNumber> {
+    let hx = ctrl.page_num.as_ref()?;
+    Some(convert_page_number(hx, warnings))
+}
+
+/// Converts an `HxPageNum` into a Core [`PageNumber`].
+fn convert_page_number(hx: &HxPageNum, warnings: &mut Vec<super::DecodeWarning>) -> PageNumber {
+    let position = parse_page_number_position(&hx.pos, warnings);
+    let number_format = match super::header::parse_number_format_opt(&hx.format_type) {
+        Some(format) => format,
+        None => {
+            if !hx.format_type.is_empty() {
+                warnings.push(super::DecodeWarning::UnknownEnumValue {
+                    attribute: "hp:pageNum@formatType",
+                    raw: hx.format_type.clone(),
+                    fallback: "DIGIT",
+                });
+            }
+            hwpforge_foundation::NumberFormatType::Digit
+        }
+    };
+    if hx.side_char.is_empty() {
+        PageNumber::new(position, number_format)
+    } else {
+        PageNumber::with_decoration(position, number_format, hx.side_char.clone())
+    }
+}
+
+/// Parses an HWPX `applyPageType` string into [`ApplyPageType`].
+fn parse_apply_page_type(
+    s: &str,
+    attribute: &'static str,
+    warnings: &mut Vec<super::DecodeWarning>,
+) -> ApplyPageType {
+    match s {
+        // 결측(빈 문자열) = 기본값 적용이 정상 — 경고 없음.
+        "" | "BOTH" | "Both" | "both" => ApplyPageType::Both,
+        "EVEN" | "Even" | "even" => ApplyPageType::Even,
+        "ODD" | "Odd" | "odd" => ApplyPageType::Odd,
+        _ => {
+            // W5-α M4: 미지 값 폴백은 유지하되 표면화한다 (증거 세탁 금지).
+            warnings.push(super::DecodeWarning::UnknownEnumValue {
+                attribute,
+                raw: s.to_string(),
+                fallback: "BOTH",
+            });
+            ApplyPageType::Both
+        }
+    }
+}
+
+/// Parses an HWPX `pos` string into [`PageNumberPosition`].
+fn parse_page_number_position(
+    s: &str,
+    warnings: &mut Vec<super::DecodeWarning>,
+) -> PageNumberPosition {
+    match s {
+        "NONE" => PageNumberPosition::None,
+        // 결측(빈 문자열) = 기본값 적용이 정상 — 경고 없음.
+        "" | "TOP_CENTER" => PageNumberPosition::TopCenter,
+        "TOP_LEFT" => PageNumberPosition::TopLeft,
+        "TOP_RIGHT" => PageNumberPosition::TopRight,
+        "BOTTOM_LEFT" => PageNumberPosition::BottomLeft,
+        "BOTTOM_CENTER" => PageNumberPosition::BottomCenter,
+        "BOTTOM_RIGHT" => PageNumberPosition::BottomRight,
+        "OUTSIDE_TOP" => PageNumberPosition::OutsideTop,
+        "OUTSIDE_BOTTOM" => PageNumberPosition::OutsideBottom,
+        "INSIDE_TOP" => PageNumberPosition::InsideTop,
+        "INSIDE_BOTTOM" => PageNumberPosition::InsideBottom,
+        _ => {
+            // W5-α M4: 미지 값 폴백 표면화.
+            warnings.push(super::DecodeWarning::UnknownEnumValue {
+                attribute: "hp:pageNum@pos",
+                raw: s.to_string(),
+                fallback: "TOP_CENTER",
+            });
+            PageNumberPosition::TopCenter
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clickhere_command_reads_utf16_lengths_and_rejects_inconsistent_data() {
+        let hint = "이름:🚀";
+        let help = "도움:값";
+        let rest = format!("Direction:wstring:{}:{hint} HelpState:wstring:{}:{help}  ", hint.encode_utf16().count(), help.encode_utf16().count());
+        let cmd = format!("Clickhere:set:{}:{rest}", rest.encode_utf16().count() - 1);
+        assert_eq!(super::clickhere_command_values(&cmd), Some((hint.to_string(), help.to_string())));
+        assert!(super::clickhere_command_values(&cmd.replacen("Direction:wstring:5:", "Direction:wstring:4:", 1)).is_none());
+        assert!(super::clickhere_command_values(&(cmd.clone() + "x")).is_none());
+        assert!(super::clickhere_command_values("Clickhere:set:999999999999999999999999999:x").is_none());
+    }
+    /// H-N3 잠금: autoNum-전용처럼 보여도 TextArt 등 다른 payload 가 실린
+    /// run 은 주입 head 로 오인 드롭하면 안 된다 (내용 무음 삭제 방지).
+    #[test]
+    fn injected_head_predicate_rejects_run_with_textart() {
+        use crate::schema::section::{HxAutoNum, HxCtrl, HxRun, HxTextArt};
+        let mut run = HxRun {
+            ctrls: vec![HxCtrl {
+                auto_num: Some(HxAutoNum {
+                    num: 1,
+                    num_type: "FOOTNOTE".to_string(),
+                    auto_num_format: None,
+                }),
+                ..Default::default()
+            }],
+            ..empty_hx_run()
+        };
+        assert!(super::is_injected_note_head_run(&run), "전제: autoNum-전용은 head");
+        run.textarts.push(HxTextArt::default());
+        assert!(
+            !super::is_injected_note_head_run(&run),
+            "TextArt 가 실린 run 을 head 로 오인하면 통째 드롭된다 (H-N3)"
+        );
+    }
+
+    /// 4차 평결 반영: titleMark 첫 run 문단에는 인코더가 주입하지 않으므로
+    /// (`NoteHeadSkipped`) 디코더도 offset 변형 없이 선두 쌍만 드롭한다 —
+    /// titleMark 문단의 후속 run 들은 오탐 없이 그대로 보존돼야 한다.
+    #[test]
+    fn injected_head_range_honors_title_mark_offset() {
+        use crate::schema::section::{
+            HxAutoNum, HxCtrl, HxParagraph, HxSubList, HxText, HxTitleMark,
+        };
+        let head = crate::decoder::section::tests::head_run();
+        let mut spacer = empty_hx_run();
+        spacer.texts = vec![HxText::new(" ")];
+        let mut title = empty_hx_run();
+        title.title_mark = Some(HxTitleMark { ignore: false });
+        let mut body = empty_hx_run();
+        body.texts = vec![HxText::new("본문")];
+
+        let make = |runs: Vec<crate::schema::section::HxRun>| HxSubList {
+            paragraphs: vec![HxParagraph { runs, ..HxParagraph::default() }],
+            ..HxSubList::default()
+        };
+        let _ = HxCtrl::default();
+        let _ = HxAutoNum { num: 0, num_type: String::new(), auto_num_format: None };
+
+        assert_eq!(
+            super::injected_head_range(&make(vec![head.clone(), spacer.clone(), body.clone()])),
+            Some((0, 2)),
+            "기본 offset 0"
+        );
+        assert_eq!(
+            super::injected_head_range(&make(vec![title, head, spacer, body])),
+            None,
+            "titleMark 첫 run 문단은 인코더가 주입하지 않으므로 쌍 미탐지 — \
+             후속 run 을 오탐 삭제하면 저작 내용 손실 (L-N1 오탐 확대 방지)"
+        );
+    }
+
+    /// autoNum(FOOTNOTE)-전용 head run (offset 대칭 테스트 공용).
+    fn head_run() -> crate::schema::section::HxRun {
+        use crate::schema::section::{HxAutoNum, HxCtrl};
+        let mut run = empty_hx_run();
+        run.ctrls = vec![HxCtrl {
+            auto_num: Some(HxAutoNum {
+                num: 1,
+                num_type: "FOOTNOTE".to_string(),
+                auto_num_format: None,
+            }),
+            ..Default::default()
+        }];
+        run
+    }
+
+    /// [`injected_head_predicate_rejects_run_with_textart`] 전용 — 전 payload
+    /// 빈 HxRun (HxRun 은 Default 미파생: 신규 필드 시 여기서 컴파일 실패).
+    fn empty_hx_run() -> crate::schema::section::HxRun {
+        crate::schema::section::HxRun {
+            char_pr_id_ref: 0,
+            sec_pr: None,
+            texts: Vec::new(),
+            tables: Vec::new(),
+            pictures: Vec::new(),
+            ctrls: Vec::new(),
+            rects: Vec::new(),
+            lines: Vec::new(),
+            ellipses: Vec::new(),
+            polygons: Vec::new(),
+            curves: Vec::new(),
+            connect_lines: Vec::new(),
+            equations: Vec::new(),
+            switches: Vec::new(),
+            title_mark: None,
+            dutmals: Vec::new(),
+            composes: Vec::new(),
+            containers: Vec::new(),
+            textarts: Vec::new(),
+            child_order: Vec::new(),
+        }
+    }
+    use super::*;
+    use hwpforge_foundation::NumberFormatType;
+
+    // ── Text-only sections ───────────────────────────────────────
+
+    #[test]
+    fn parse_empty_section() {
+        let xml = r#"<sec></sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.paragraphs.is_empty());
+        assert!(result.page_settings.is_none());
+    }
+
+    #[test]
+    fn parse_single_text_paragraph() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <t>안녕하세요</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.paragraphs.len(), 1);
+
+        let para = &result.paragraphs[0];
+        assert_eq!(para.para_shape_id.get(), 0);
+        assert_eq!(para.runs.len(), 1);
+        assert_eq!(para.runs[0].content.as_text(), Some("안녕하세요"));
+    }
+
+    #[test]
+    fn table_out_in_margin_and_sz_height_are_promoted() {
+        // W3a: outMargin/inMargin 은 구조 필드로, 재저장 sz height 는
+        // decode-only 캐시로 승격된다 (분할 표에선 첫 조각 높이 — W0 실측).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1" repeatHeader="1" pageBreak="CELL">
+                        <sz width="48189" height="2831"/>
+                        <outMargin left="283" right="284" top="240" bottom="241"/>
+                        <inMargin left="510" right="511" top="141" bottom="142"/>
+                        <tr><tc>
+                            <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>셀</t></run></p></subList>
+                            <cellAddr colAddr="0" rowAddr="0"/>
+                            <cellSpan colSpan="1" rowSpan="1"/>
+                            <cellSz width="48189" height="2831"/>
+                        </tc></tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let table = result.paragraphs[0].runs[0].content.as_table().expect("table");
+        let out = table.out_margin.expect("out_margin promoted");
+        assert_eq!(
+            (out.left.as_i32(), out.right.as_i32(), out.top.as_i32(), out.bottom.as_i32()),
+            (283, 284, 240, 241)
+        );
+        let inm = table.in_margin.expect("in_margin promoted");
+        assert_eq!(
+            (inm.left.as_i32(), inm.right.as_i32(), inm.top.as_i32(), inm.bottom.as_i32()),
+            (510, 511, 141, 142)
+        );
+        let cache = table.layout_cache.expect("layout cache attached");
+        assert_eq!(cache.saved_sz_height.expect("sz height promoted").as_i32(), 2831);
+        assert!(cache.default_flow_pos, "pos 없음 = 기본 flow");
+    }
+
+    #[test]
+    fn table_sz_height_zero_or_missing_margins_normalize_to_none() {
+        // blank-HPC 실측: native 저작 분할 표는 sz height=0 — absent 취급.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1">
+                        <sz width="48189" height="0"/>
+                        <tr><tc>
+                            <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>셀</t></run></p></subList>
+                            <cellSpan colSpan="1" rowSpan="1"/>
+                            <cellSz width="48189" height="0"/>
+                        </tc></tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let table = result.paragraphs[0].runs[0].content.as_table().expect("table");
+        let cache = table.layout_cache.expect("layout cache attached");
+        assert!(cache.saved_sz_height.is_none(), "sz height=0 = absent");
+        assert!(table.out_margin.is_none());
+        assert!(table.in_margin.is_none());
+    }
+
+    #[test]
+    fn table_non_default_pos_is_flagged() {
+        // treatAsChar=1 등 비기본 pos = 렌더러 admission 거부 신호.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1">
+                        <pos treatAsChar="1" flowWithText="1" vertRelTo="PARA" horzRelTo="COLUMN"
+                             vertOffset="0" horzOffset="0" allowOverlap="0"/>
+                        <tr><tc>
+                            <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>셀</t></run></p></subList>
+                            <cellSpan colSpan="1" rowSpan="1"/>
+                            <cellSz width="48189" height="0"/>
+                        </tc></tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let table = result.paragraphs[0].runs[0].content.as_table().expect("table");
+        assert!(!table.layout_cache.expect("cache").default_flow_pos);
+    }
+
+    #[test]
+    fn linesegarray_is_promoted_to_layout_cache() {
+        // W1b: textpos 는 wire 스트림 좌표 — 텍스트 총길이(8유닛)를 넘지
+        // 않는 정합 fixture 여야 승격된다 (범위 밖 = fail-closed 거부).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>본문 줄나눔 예시</t></run>
+                <linesegarray>
+                    <lineseg textpos="0" vertpos="0" vertsize="1000" textheight="1000"
+                             baseline="850" spacing="600" horzpos="0" horzsize="48188"
+                             flags="393216"/>
+                    <lineseg textpos="6" vertpos="1600" vertsize="1000" textheight="1000"
+                             baseline="850" spacing="600" horzpos="0" horzsize="48188"
+                             flags="1441792"/>
+                </linesegarray>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cache = result.paragraphs[0].layout_cache.as_ref().expect("cache promoted");
+        assert_eq!(cache.line_count(), 2);
+        assert_eq!(cache.lines[0].vertsize, 1000);
+        assert_eq!(cache.lines[1].textpos, 6);
+        assert_eq!(cache.lines[1].vertpos, 1600);
+        assert_eq!(cache.lines[1].flags, 1_441_792);
+        assert!(result.warnings.is_empty(), "no drop warning: {:?}", result.warnings);
+    }
+
+    #[test]
+    fn out_of_range_textpos_drops_cache_with_warning() {
+        // 텍스트 2유닛인데 textpos=70 — wire 총길이와 모순되는 조작 캐시는
+        // 승격하지 않고 경고한다 (W1b fail-closed).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>본문</t></run>
+                <linesegarray>
+                    <lineseg textpos="0" vertpos="0" vertsize="1000"/>
+                    <lineseg textpos="70" vertpos="1600" vertsize="1000"/>
+                </linesegarray>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.paragraphs[0].layout_cache.is_none());
+        assert!(
+            result.warnings.iter().any(|w| matches!(
+                w,
+                super::super::DecodeWarning::LayoutCacheDropped { path, reason }
+                    if path.to_string() == "section[0].para[0]" && reason.contains("70")
+            )),
+            "expected LayoutCacheDropped with path, got {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn mid_paragraph_marker_normalizes_following_lines() {
+        // 중간 각주 marker(8유닛) 뒤 줄 시작 — 종전 선두-균일 차감은 이
+        // 문단을 무음 오절단했다 (§1f 따름정리). wire: 가나다=0..3,
+        // ctrl=3..11, 라마바=11..14 → 줄2 시작 raw 12 = Core 4.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>가나다</t><ctrl><footNote number="1"><subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>각주</t></run></p></subList></footNote></ctrl><t>라마바</t></run>
+                <linesegarray>
+                    <lineseg textpos="0" vertpos="0" vertsize="1000"/>
+                    <lineseg textpos="12" vertpos="1600" vertsize="1000"/>
+                </linesegarray>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cache = result.paragraphs[0].layout_cache.as_ref().expect("promoted");
+        assert_eq!(cache.lines[0].textpos, 0);
+        assert_eq!(cache.lines[1].textpos, 4, "raw 12 − marker 8 = core 4");
+    }
+
+    #[test]
+    fn marker_interior_textpos_drops_cache_with_warning() {
+        // 줄 시작이 marker 내부(raw 5 ∈ ctrl 3..11)면 좌표를 신뢰할 수
+        // 없다 — 캐시 드롭 + 경고.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>가나다</t><ctrl><autoNum num="1" numType="PAGE"/></ctrl><t>라마바</t></run>
+                <linesegarray>
+                    <lineseg textpos="0" vertpos="0" vertsize="1000"/>
+                    <lineseg textpos="5" vertpos="1600" vertsize="1000"/>
+                </linesegarray>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.paragraphs[0].layout_cache.is_none());
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| matches!(w, super::super::DecodeWarning::LayoutCacheDropped { .. })));
+    }
+
+    #[test]
+    fn paragraph_without_linesegarray_has_no_layout_cache() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>본문</t></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.paragraphs[0].layout_cache.is_none());
+    }
+
+    #[test]
+    fn textpos_normalization_subtracts_leading_section_controls() {
+        // W2 실측 불변식 (규칙 문서 §1): 첫 문단의 secPr(8) + colPr ctrl(8)
+        // = 16 스트림 유닛 → 승격된 textpos 는 보이는-텍스트 좌표 (70−16=54).
+        // 한컴의 "선행 무텍스트 run" 형태.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL"/>
+                    <ctrl><colPr type="NEWSPAPER" layout="LEFT" colCount="1" sameSz="1" sameGap="0"/></ctrl>
+                </run>
+                <run charPrIDRef="0"><t>본문 텍스트</t></run>
+                <linesegarray>
+                    <lineseg textpos="16" vertpos="0" vertsize="1000"/>
+                    <lineseg textpos="20" vertpos="1600" vertsize="1000"/>
+                </linesegarray>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cache = result.paragraphs[0].layout_cache.as_ref().expect("promoted");
+        assert_eq!(cache.lines[0].textpos, 0, "16 − 16");
+        assert_eq!(cache.lines[1].textpos, 4, "20 − 16");
+    }
+
+    #[test]
+    fn textpos_normalization_covers_secpr_in_same_run_as_text() {
+        // 같은 run 에 secPr + 텍스트가 함께 있는 형태 — 스트림상 secPr 는
+        // 텍스트보다 앞서므로 동일하게 차감돼야 한다.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL"/>
+                    <t>본문</t>
+                </run>
+                <linesegarray>
+                    <lineseg textpos="8" vertpos="0" vertsize="1000"/>
+                </linesegarray>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cache = result.paragraphs[0].layout_cache.as_ref().expect("promoted");
+        assert_eq!(cache.lines[0].textpos, 0, "8 − 8(secPr)");
+    }
+
+    #[test]
+    fn textpos_normalization_ignores_inline_ctrls() {
+        // 인라인 ctrl(각주 등)은 Core run 으로 남으므로 차감하지 않는다 —
+        // 선행 배치 시 소비자(smithy-pdf) 가드가 fail-closed 로 거부.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>가나</t></run>
+                <run charPrIDRef="0"><ctrl><bookmark name="b"/></ctrl></run>
+                <linesegarray>
+                    <lineseg textpos="0" vertpos="0" vertsize="1000"/>
+                </linesegarray>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cache = result.paragraphs[0].layout_cache.as_ref().expect("promoted");
+        assert_eq!(cache.lines[0].textpos, 0, "차감 없음");
+    }
+
+    #[test]
+    fn parse_multiple_runs_in_paragraph() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="1">
+                <run charPrIDRef="0"><t>Hello </t></run>
+                <run charPrIDRef="1"><t>World</t></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let para = &result.paragraphs[0];
+        assert_eq!(para.runs.len(), 2);
+        assert_eq!(para.runs[0].char_shape_id.get(), 0);
+        assert_eq!(para.runs[0].content.as_text(), Some("Hello "));
+        assert_eq!(para.runs[1].char_shape_id.get(), 1);
+        assert_eq!(para.runs[1].content.as_text(), Some("World"));
+    }
+
+    #[test]
+    fn parse_multiple_paragraphs() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0"><run charPrIDRef="0"><t>First</t></run></p>
+            <p paraPrIDRef="1"><run charPrIDRef="0"><t>Second</t></run></p>
+            <p paraPrIDRef="2"><run charPrIDRef="0"><t>Third</t></run></p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.paragraphs.len(), 3);
+        assert_eq!(result.paragraphs[2].para_shape_id.get(), 2);
+    }
+
+    #[test]
+    fn empty_text_is_normalized_to_empty_run() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t/></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        // Empty paragraphs are normalized to contain a single empty text run
+        assert_eq!(result.paragraphs[0].runs.len(), 1);
+        assert_eq!(result.paragraphs[0].runs[0].content.as_text(), Some(""));
+    }
+
+    #[test]
+    fn empty_paragraph_placeholder_preserves_authored_char_shape() {
+        // Visually empty paragraphs still carry a real charPrIDRef on the
+        // wire; the normalization placeholder must keep it so that editing
+        // surfaces (cell stamping / set-cell) can restore styled text.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="7"><t/></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.paragraphs[0].runs.len(), 1);
+        assert_eq!(result.paragraphs[0].runs[0].content.as_text(), Some(""));
+        assert_eq!(result.paragraphs[0].runs[0].char_shape_id.get(), 7);
+    }
+
+    #[test]
+    fn empty_paragraph_first_authored_char_shape_wins() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="3"><t/></run>
+                <run charPrIDRef="5"><t/></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.paragraphs[0].runs.len(), 1);
+        assert_eq!(result.paragraphs[0].runs[0].char_shape_id.get(), 3);
+    }
+
+    #[test]
+    fn paragraph_without_wire_runs_defaults_char_shape_zero() {
+        // No <run> at all on the wire — nothing authored, index 0 is honest.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0"></p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.paragraphs[0].runs.len(), 1);
+        assert_eq!(result.paragraphs[0].runs[0].content.as_text(), Some(""));
+        assert_eq!(result.paragraphs[0].runs[0].char_shape_id.get(), 0);
+    }
+
+    #[test]
+    fn empty_table_cell_preserves_authored_char_shape() {
+        // The class-B stamping target: a visually empty form cell whose wire
+        // run carries the form's character style.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1">
+                        <tr>
+                            <tc name="A1">
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="9"><t/></run></p></subList>
+                            </tc>
+                        </tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        match &result.paragraphs[0].runs[0].content {
+            RunContent::Table(table) => {
+                let cell = &table.rows[0].cells[0];
+                assert_eq!(cell.paragraphs[0].runs[0].content.as_text(), Some(""));
+                assert_eq!(cell.paragraphs[0].runs[0].char_shape_id.get(), 9);
+            }
+            _ => panic!("expected Table"),
+        }
+    }
+
+    // ── Page settings ────────────────────────────────────────────
+
+    #[test]
+    fn extract_page_settings_from_first_paragraph() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="4252" footer="4252" gutter="0"
+                                    left="8504" right="8504" top="5668" bottom="4252"/>
+                        </pagePr>
+                    </secPr>
+                    <t>Content</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ps = result.page_settings.unwrap();
+        assert_eq!(ps.width.as_i32(), 59528);
+        assert_eq!(ps.height.as_i32(), 84188);
+        assert_eq!(ps.margin_left.as_i32(), 8504);
+        assert_eq!(ps.margin_right.as_i32(), 8504);
+        assert_eq!(ps.margin_top.as_i32(), 5668);
+        assert_eq!(ps.margin_bottom.as_i32(), 4252);
+        assert_eq!(ps.header_margin.as_i32(), 4252);
+        assert_eq!(ps.footer_margin.as_i32(), 4252);
+    }
+
+    #[test]
+    fn no_sec_pr_gives_none_page_settings() {
+        let xml = r#"<sec><p paraPrIDRef="0"><run charPrIDRef="0"><t>Hi</t></run></p></sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.page_settings.is_none());
+    }
+
+    // ── Table sections ───────────────────────────────────────────
+
+    #[test]
+    fn parse_simple_table() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="2" colCnt="2">
+                        <tr>
+                            <tc name="A1">
+                                <cellSpan rowSpan="1" colSpan="1"/>
+                                <cellSz width="5000" height="1000"/>
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>Cell1</t></run></p></subList>
+                            </tc>
+                            <tc name="B1">
+                                <cellSpan rowSpan="1" colSpan="1"/>
+                                <cellSz width="5000" height="1000"/>
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>Cell2</t></run></p></subList>
+                            </tc>
+                        </tr>
+                        <tr>
+                            <tc name="A2">
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>Cell3</t></run></p></subList>
+                            </tc>
+                            <tc name="B2">
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>Cell4</t></run></p></subList>
+                            </tc>
+                        </tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let run = &result.paragraphs[0].runs[0];
+
+        match &run.content {
+            RunContent::Table(table) => {
+                assert_eq!(table.rows.len(), 2);
+                assert_eq!(table.rows[0].cells.len(), 2);
+
+                let cell0 = &table.rows[0].cells[0];
+                assert_eq!(cell0.col_span, 1);
+                assert_eq!(cell0.row_span, 1);
+                assert_eq!(cell0.width.as_i32(), 5000);
+                assert_eq!(cell0.paragraphs[0].runs[0].content.as_text(), Some("Cell1"),);
+
+                let cell3 = &table.rows[1].cells[0];
+                assert_eq!(cell3.paragraphs[0].runs[0].content.as_text(), Some("Cell3"),);
+            }
+            _ => panic!("expected Table content"),
+        }
+    }
+
+    #[test]
+    fn table_cell_without_sublist_gets_empty_paragraph() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1">
+                        <tr>
+                            <tc name="A1"/>
+                        </tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        match &result.paragraphs[0].runs[0].content {
+            RunContent::Table(table) => {
+                let cell = &table.rows[0].cells[0];
+                assert_eq!(cell.paragraphs.len(), 1); // default empty paragraph
+            }
+            _ => panic!("expected Table"),
+        }
+    }
+
+    // ── Image sections ───────────────────────────────────────────
+
+    #[test]
+    fn parse_picture_with_image() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <pic id="pic1">
+                        <img binaryItemIDRef="logo.png" bright="0" contrast="0"/>
+                        <curSz width="10000" height="5000"/>
+                    </pic>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        match &result.paragraphs[0].runs[0].content {
+            RunContent::Image(img) => {
+                assert_eq!(img.path, "BinData/logo.png");
+                assert_eq!(img.width.as_i32(), 10000);
+                assert_eq!(img.height.as_i32(), 5000);
+                assert_eq!(img.format, ImageFormat::Png);
+            }
+            _ => panic!("expected Image"),
+        }
+    }
+
+    #[test]
+    fn parse_picture_with_object_placement() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <pic id="pic1" textWrap="SQUARE" textFlow="RIGHT_ONLY">
+                        <img binaryItemIDRef="logo.png" bright="0" contrast="0"/>
+                        <curSz width="10000" height="5000"/>
+                        <pos treatAsChar="0" affectLSpacing="0" flowWithText="1" allowOverlap="1"
+                             holdAnchorAndSO="0" vertRelTo="PAPER" horzRelTo="PAGE"
+                             vertAlign="TOP" horzAlign="LEFT" vertOffset="1200" horzOffset="3400"/>
+                    </pic>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        match &result.paragraphs[0].runs[0].content {
+            RunContent::Image(img) => {
+                let placement = img.placement.as_ref().expect("placement should be decoded");
+                assert_eq!(placement.text_wrap, ObjectTextWrap::Square);
+                assert_eq!(placement.text_flow, ObjectTextFlow::RightOnly);
+                assert!(!placement.treat_as_char);
+                assert!(placement.flow_with_text);
+                assert!(placement.allow_overlap);
+                assert_eq!(placement.vert_rel_to, ObjectRelativeTo::Paper);
+                assert_eq!(placement.horz_rel_to, ObjectRelativeTo::Page);
+                assert_eq!(placement.vert_offset.as_i32(), 1200);
+                assert_eq!(placement.horz_offset.as_i32(), 3400);
+            }
+            _ => panic!("expected Image"),
+        }
+    }
+
+    #[test]
+    fn picture_without_img_child_is_normalized() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <pic id="pic1"/>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        // Empty paragraphs are normalized to contain a single empty text run
+        assert_eq!(result.paragraphs[0].runs.len(), 1);
+        assert_eq!(result.paragraphs[0].runs[0].content.as_text(), Some(""));
+    }
+
+    // ── Image format guessing ────────────────────────────────────
+
+    #[test]
+    fn guess_formats() {
+        assert_eq!(guess_image_format("logo.png"), ImageFormat::Png);
+        assert_eq!(guess_image_format("photo.jpg"), ImageFormat::Jpeg);
+        assert_eq!(guess_image_format("photo.JPEG"), ImageFormat::Jpeg);
+        assert_eq!(guess_image_format("anim.gif"), ImageFormat::Gif);
+        assert_eq!(guess_image_format("icon.bmp"), ImageFormat::Bmp);
+        assert_eq!(guess_image_format("clip.wmf"), ImageFormat::Wmf);
+        assert_eq!(guess_image_format("draw.emf"), ImageFormat::Emf);
+        assert!(matches!(guess_image_format("unknown"), ImageFormat::Unknown(_)));
+    }
+
+    // ── Error cases ──────────────────────────────────────────────
+
+    #[test]
+    fn parse_invalid_xml() {
+        let err = parse_section("<not-closed", 0, &HashMap::new()).unwrap_err();
+        assert!(matches!(err, HwpxError::XmlParse { .. }));
+    }
+
+    // ── Nesting depth limit ─────────────────────────────────────
+
+    #[test]
+    fn nested_tables_within_limit_succeeds() {
+        // 1 level of nesting: table → cell → paragraph (depth 1)
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1">
+                        <tr><tc name="A1">
+                            <subList><p paraPrIDRef="0"><run charPrIDRef="0">
+                                <tbl rowCnt="1" colCnt="1">
+                                    <tr><tc name="A1">
+                                        <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>Deep</t></run></p></subList>
+                                    </tc></tr>
+                                </tbl>
+                            </run></p></subList>
+                        </tc></tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+        assert!(parse_section(xml, 0, &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn nesting_depth_exceeded_returns_error() {
+        use crate::schema::section::HxTable;
+        // Directly call convert_table at max depth to trigger the limit
+        let hx = HxTable { row_cnt: 0, col_cnt: 0, rows: vec![], ..Default::default() };
+        let err = convert_table(&hx, MAX_NESTING_DEPTH, &mut DecodeCtx::new(0)).unwrap_err();
+        match &err {
+            HwpxError::InvalidStructure { detail } => {
+                assert!(detail.contains("nesting depth"));
+            }
+            _ => panic!("expected InvalidStructure, got: {err:?}"),
+        }
+    }
+
+    #[test]
+    fn table_row_count_mismatch_returns_error() {
+        use crate::schema::section::{HxTable, HxTableRow};
+        // Create table with rowCnt=2 but only 1 actual row
+        let hx = HxTable {
+            row_cnt: 2,
+            col_cnt: 1,
+            rows: vec![HxTableRow { cells: vec![] }],
+            ..Default::default()
+        };
+        let err = convert_table(&hx, 0, &mut DecodeCtx::new(0)).unwrap_err();
+        match &err {
+            HwpxError::InvalidStructure { detail } => {
+                assert!(detail.contains("rowCnt=2"));
+                assert!(detail.contains("contains 1"));
+            }
+            _ => panic!("expected InvalidStructure, got: {err:?}"),
+        }
+    }
+
+    #[test]
+    fn table_page_break_and_repeat_header_decode() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1" pageBreak="TABLE" repeatHeader="0">
+                        <tr><tc name="A1">
+                            <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>x</t></run></p></subList>
+                        </tc></tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let table = result.paragraphs[0].runs[0].content.as_table().unwrap();
+        assert_eq!(table.page_break, TablePageBreak::Table);
+        assert!(!table.repeat_header);
+    }
+
+    #[test]
+    fn table_decode_defaults_missing_page_break_and_repeat_header() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1">
+                        <tr><tc name="A1">
+                            <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>x</t></run></p></subList>
+                        </tc></tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let table = result.paragraphs[0].runs[0].content.as_table().unwrap();
+        assert_eq!(table.page_break, TablePageBreak::Cell);
+        assert!(table.repeat_header);
+    }
+
+    #[test]
+    fn table_decode_preserves_row_header_markers() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="2" colCnt="1" repeatHeader="1">
+                        <tr>
+                            <tc name="A1" header="1">
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>x</t></run></p></subList>
+                            </tc>
+                        </tr>
+                        <tr>
+                            <tc name="A2">
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>y</t></run></p></subList>
+                            </tc>
+                        </tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let table = result.paragraphs[0].runs[0].content.as_table().unwrap();
+        assert!(table.rows[0].is_header);
+        assert!(!table.rows[1].is_header);
+    }
+
+    #[test]
+    fn table_decode_rejects_non_leading_header_rows() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="2" colCnt="1">
+                        <tr>
+                            <tc name="A1">
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>x</t></run></p></subList>
+                            </tc>
+                        </tr>
+                        <tr>
+                            <tc name="A2" header="1">
+                                <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>y</t></run></p></subList>
+                            </tc>
+                        </tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+
+        let err =
+            parse_section(xml, 0, &HashMap::new()).expect_err("non-leading header rows must fail");
+        match err {
+            HwpxError::InvalidStructure { detail } => {
+                assert!(detail.contains("non-leading table header row"));
+            }
+            other => panic!("expected InvalidStructure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_decode_rejects_unknown_page_break_value() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="1" pageBreak="MYSTERY">
+                        <tr><tc name="A1">
+                            <subList><p paraPrIDRef="0"><run charPrIDRef="0"><t>x</t></run></p></subList>
+                        </tc></tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+
+        let err = parse_section(xml, 0, &HashMap::new()).expect_err("unknown pageBreak must fail");
+        match err {
+            HwpxError::InvalidStructure { detail } => {
+                assert!(detail.contains("unsupported table pageBreak value: MYSTERY"));
+            }
+            other => panic!("expected InvalidStructure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_decode_preserves_presentation_fields() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <tbl rowCnt="1" colCnt="2" cellSpacing="120" borderFillIDRef="9">
+                        <tr>
+                            <tc name="A1" borderFillIDRef="4" hasMargin="1">
+                                <subList vertAlign="TOP">
+                                    <p paraPrIDRef="0"><run charPrIDRef="0"><t>a</t></run></p>
+                                </subList>
+                                <cellAddr colAddr="0" rowAddr="0"/>
+                                <cellSpan colSpan="1" rowSpan="1"/>
+                                <cellSz width="10000" height="282"/>
+                                <cellMargin left="4251" right="5669" top="2834" bottom="1417"/>
+                            </tc>
+                            <tc name="B1" borderFillIDRef="7">
+                                <subList vertAlign="BOTTOM">
+                                    <p paraPrIDRef="0"><run charPrIDRef="0"><t>b</t></run></p>
+                                </subList>
+                                <cellAddr colAddr="1" rowAddr="0"/>
+                                <cellSpan colSpan="1" rowSpan="1"/>
+                                <cellSz width="10000" height="1281"/>
+                                <cellMargin left="510" right="510" top="141" bottom="141"/>
+                            </tc>
+                        </tr>
+                    </tbl>
+                </run>
+            </p>
+        </sec>"#;
+
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let table = result.paragraphs[0].runs[0].content.as_table().unwrap();
+
+        assert_eq!(table.cell_spacing, Some(HwpUnit::new(120).unwrap()));
+        assert_eq!(table.border_fill_id, Some(9));
+        assert_eq!(table.rows[0].height, Some(HwpUnit::new(1281).unwrap()));
+
+        let first = &table.rows[0].cells[0];
+        assert_eq!(first.height, Some(HwpUnit::new(282).unwrap()));
+        assert_eq!(first.border_fill_id, Some(4));
+        assert_eq!(first.vertical_align, Some(TableVerticalAlign::Top));
+        assert_eq!(
+            first.margin,
+            Some(TableMargin {
+                left: HwpUnit::new(4251).unwrap(),
+                right: HwpUnit::new(5669).unwrap(),
+                top: HwpUnit::new(2834).unwrap(),
+                bottom: HwpUnit::new(1417).unwrap(),
+            }),
+        );
+
+        let second = &table.rows[0].cells[1];
+        assert_eq!(second.height, Some(HwpUnit::new(1281).unwrap()));
+        assert_eq!(second.border_fill_id, Some(7));
+        assert_eq!(second.vertical_align, Some(TableVerticalAlign::Bottom));
+    }
+
+    // ── Korean text preservation ─────────────────────────────────
+
+    #[test]
+    fn korean_utf8_preservation() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>우리는 수학을 공부한다.</t></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.paragraphs[0].runs[0].content.as_text(), Some("우리는 수학을 공부한다."),);
+    }
+
+    // ── Header / Footer / PageNum ctrl parsing ──────────────────
+
+    #[test]
+    fn parse_header_ctrl() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <header id="0" applyPageType="BOTH">
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0">
+                                    <run charPrIDRef="0"><t>Header Text</t></run>
+                                </p>
+                            </subList>
+                        </header>
+                    </ctrl>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let [header] = result.headers.as_slice() else {
+            panic!("expected exactly one header, got {}", result.headers.len());
+        };
+        assert_eq!(header.apply_page_type, ApplyPageType::Both);
+        assert_eq!(header.paragraphs.len(), 1);
+        assert_eq!(header.paragraphs[0].runs[0].content.as_text(), Some("Header Text"));
+    }
+
+    #[test]
+    fn parse_footer_ctrl() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <footer id="0" applyPageType="EVEN">
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0">
+                                    <run charPrIDRef="0"><t>Footer Text</t></run>
+                                </p>
+                            </subList>
+                        </footer>
+                    </ctrl>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let [footer] = result.footers.as_slice() else {
+            panic!("expected exactly one footer, got {}", result.footers.len());
+        };
+        assert_eq!(footer.apply_page_type, ApplyPageType::Even);
+        assert_eq!(footer.paragraphs.len(), 1);
+        assert_eq!(footer.paragraphs[0].runs[0].content.as_text(), Some("Footer Text"));
+    }
+
+    #[test]
+    fn parse_page_number_ctrl() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <pageNum pos="BOTTOM_CENTER" formatType="DIGIT" sideChar="- "/>
+                    </ctrl>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let pn = result.page_number.expect("should have page number");
+        assert_eq!(pn.position, PageNumberPosition::BottomCenter);
+        assert_eq!(pn.number_format, NumberFormatType::Digit);
+        assert_eq!(pn.decoration, "- ");
+    }
+
+    #[test]
+    fn parse_header_and_footer_and_pagenum_in_same_section() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <header id="0" applyPageType="BOTH">
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0">
+                                    <run charPrIDRef="0"><t>My Header</t></run>
+                                </p>
+                            </subList>
+                        </header>
+                    </ctrl>
+                    <ctrl>
+                        <footer id="0" applyPageType="ODD">
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0">
+                                    <run charPrIDRef="0"><t>My Footer</t></run>
+                                </p>
+                            </subList>
+                        </footer>
+                    </ctrl>
+                    <ctrl>
+                        <pageNum pos="TOP_LEFT" formatType="ROMAN_CAPITAL" sideChar=""/>
+                    </ctrl>
+                    <t>Body text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+
+        let [header] = result.headers.as_slice() else {
+            panic!("expected exactly one header, got {}", result.headers.len());
+        };
+        assert_eq!(header.apply_page_type, ApplyPageType::Both);
+        assert_eq!(header.paragraphs[0].runs[0].content.as_text(), Some("My Header"));
+
+        let [footer] = result.footers.as_slice() else {
+            panic!("expected exactly one footer, got {}", result.footers.len());
+        };
+        assert_eq!(footer.apply_page_type, ApplyPageType::Odd);
+        assert_eq!(footer.paragraphs[0].runs[0].content.as_text(), Some("My Footer"));
+
+        let pn = result.page_number.expect("should have page number");
+        assert_eq!(pn.position, PageNumberPosition::TopLeft);
+        assert_eq!(pn.number_format, NumberFormatType::RomanCapital);
+        assert!(pn.decoration.is_empty());
+    }
+
+    #[test]
+    fn section_without_ctrls_has_no_header_footer_pagenum() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>Plain text</t></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.headers.is_empty());
+        assert!(result.footers.is_empty());
+        assert!(result.page_number.is_none());
+    }
+
+    // ── Footnote / Endnote / TextBox decoder tests ────────────
+
+    #[test]
+    fn parse_footnote_ctrl() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="2">
+                    <ctrl>
+                        <footNote instId="42">
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0">
+                                    <run charPrIDRef="0"><t>Footnote body</t></run>
+                                </p>
+                            </subList>
+                        </footNote>
+                    </ctrl>
+                    <t>Main text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let para = &result.paragraphs[0];
+
+        // Should have text run + footnote run
+        assert!(para.runs.len() >= 2, "expected at least 2 runs, got {}", para.runs.len());
+
+        // Find the footnote run
+        let footnote_run =
+            para.runs.iter().find(|r| r.content.is_control()).expect("no control run");
+        match &footnote_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Footnote { inst_id, paragraphs } => {
+                    assert_eq!(*inst_id, Some(hwpforge_core::ObjectId::new(42)));
+                    assert_eq!(paragraphs.len(), 1);
+                    assert_eq!(paragraphs[0].runs[0].content.as_text(), Some("Footnote body"));
+                }
+                other => panic!("expected Footnote, got {other:?}"),
+            },
+            other => panic!("expected Control, got {other:?}"),
+        }
+        assert_eq!(footnote_run.char_shape_id.get(), 2);
+    }
+
+    #[test]
+    fn parse_endnote_ctrl() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <endNote>
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0">
+                                    <run charPrIDRef="0"><t>Endnote body</t></run>
+                                </p>
+                            </subList>
+                        </endNote>
+                    </ctrl>
+                    <t>Main text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let para = &result.paragraphs[0];
+
+        let endnote_run =
+            para.runs.iter().find(|r| r.content.is_control()).expect("no control run");
+        match &endnote_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Endnote { inst_id, paragraphs } => {
+                    assert_eq!(*inst_id, None);
+                    assert_eq!(paragraphs.len(), 1);
+                    assert_eq!(paragraphs[0].runs[0].content.as_text(), Some("Endnote body"));
+                }
+                other => panic!("expected Endnote, got {other:?}"),
+            },
+            other => panic!("expected Control, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_textbox_rect() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="3">
+                    <rect id="" zOrder="0" numberingType="NONE" textWrap="TOP_AND_BOTTOM"
+                          textFlow="BOTH_SIDES" lock="0" dropcapstyle="None"
+                          href="" groupLevel="0" instid="12345" ratio="0">
+                        <sz width="14000" height="8000" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
+                        <pos treatAsChar="1" affectLSpacing="0" flowWithText="0" allowOverlap="0"
+                             holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA"
+                             vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>
+                        <drawText lastWidth="13434" name="" editable="0">
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0">
+                                    <run charPrIDRef="0"><t>Box content</t></run>
+                                </p>
+                            </subList>
+                        </drawText>
+                    </rect>
+                    <t>Main text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let para = &result.paragraphs[0];
+
+        let tb_run = para.runs.iter().find(|r| r.content.is_control()).expect("no control run");
+        assert_eq!(tb_run.char_shape_id.get(), 3);
+        match &tb_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::TextBox {
+                    paragraphs, width, height, placement, ..
+                } => {
+                    assert_eq!(paragraphs.len(), 1);
+                    assert_eq!(paragraphs[0].runs[0].content.as_text(), Some("Box content"));
+                    assert_eq!(width.as_i32(), 14000);
+                    assert_eq!(height.as_i32(), 8000);
+                    assert!(placement.is_none());
+                }
+                other => panic!("expected TextBox, got {other:?}"),
+            },
+            other => panic!("expected Control, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rect_without_draw_text_decodes_to_control_rect() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <rect id="" zOrder="0" numberingType="NONE" textWrap="TOP_AND_BOTTOM"
+                          textFlow="BOTH_SIDES" lock="0" dropcapstyle="None"
+                          href="" groupLevel="0" instid="0" ratio="0"/>
+                    <t>Main text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        // The rect without drawText now produces a Control::Rect run alongside the text run.
+        assert_eq!(result.paragraphs[0].runs.len(), 2);
+        let texts: Vec<_> =
+            result.paragraphs[0].runs.iter().filter_map(|r| r.content.as_text()).collect();
+        assert_eq!(texts, vec!["Main text"]);
+        let rect_runs: usize = result.paragraphs[0]
+            .runs
+            .iter()
+            .filter(|r| {
+                matches!(r.content.as_control(), Some(hwpforge_core::control::Control::Rect { .. }))
+            })
+            .count();
+        assert_eq!(rect_runs, 1, "expected one Control::Rect run");
+    }
+
+    #[test]
+    fn parse_footnote_with_multiple_paragraphs() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <footNote>
+                            <subList id="0" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0"><run charPrIDRef="0"><t>Line 1</t></run></p>
+                                <p paraPrIDRef="0"><run charPrIDRef="0"><t>Line 2</t></run></p>
+                            </subList>
+                        </footNote>
+                    </ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ctrl_run = result.paragraphs[0].runs.iter().find(|r| r.content.is_control()).unwrap();
+        match &ctrl_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Footnote { paragraphs, .. } => {
+                    assert_eq!(paragraphs.len(), 2);
+                    assert_eq!(paragraphs[0].runs[0].content.as_text(), Some("Line 1"));
+                    assert_eq!(paragraphs[1].runs[0].content.as_text(), Some("Line 2"));
+                }
+                other => panic!("expected Footnote, got {other:?}"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    // ── Multi-column (다단) decoder tests ────────────────────────
+
+    #[test]
+    fn parse_two_column_equal_width() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <colPr id="" type="NEWSPAPER" layout="LEFT" colCount="2" sameSz="1" sameGap="1134"/>
+                    </ctrl>
+                    <t>Two column text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cs = result.column_settings.expect("should have column_settings");
+        assert_eq!(cs.column_type, ColumnType::Newspaper);
+        assert_eq!(cs.layout_mode, ColumnLayoutMode::Left);
+        assert_eq!(cs.columns.len(), 2);
+        assert_eq!(cs.columns[0].gap.as_i32(), 1134);
+        assert_eq!(cs.columns[1].gap.as_i32(), 0); // last column has no gap
+    }
+
+    #[test]
+    fn parse_three_column_variable_width() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <colPr id="" type="NEWSPAPER" layout="LEFT" colCount="3" sameSz="0" sameGap="0">
+                            <col width="10000" gap="500"/>
+                            <col width="15000" gap="500"/>
+                            <col width="10000" gap="0"/>
+                        </colPr>
+                    </ctrl>
+                    <t>Variable columns</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cs = result.column_settings.expect("should have column_settings");
+        assert_eq!(cs.columns.len(), 3);
+        assert_eq!(cs.columns[0].width.as_i32(), 10000);
+        assert_eq!(cs.columns[0].gap.as_i32(), 500);
+        assert_eq!(cs.columns[1].width.as_i32(), 15000);
+        assert_eq!(cs.columns[1].gap.as_i32(), 500);
+        assert_eq!(cs.columns[2].width.as_i32(), 10000);
+        assert_eq!(cs.columns[2].gap.as_i32(), 0);
+    }
+
+    #[test]
+    fn parse_parallel_column_type() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <colPr id="" type="PARALLEL" layout="MIRROR" colCount="2" sameSz="1" sameGap="850"/>
+                    </ctrl>
+                    <t>Parallel columns</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cs = result.column_settings.expect("should have column_settings");
+        assert_eq!(cs.column_type, ColumnType::Parallel);
+        assert_eq!(cs.layout_mode, ColumnLayoutMode::Mirror);
+        assert_eq!(cs.columns.len(), 2);
+    }
+
+    #[test]
+    fn parse_single_column_colpr_returns_none() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <colPr id="" type="NEWSPAPER" layout="LEFT" colCount="1" sameSz="1" sameGap="0"/>
+                    </ctrl>
+                    <t>Single column</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.column_settings.is_none(), "colCount=1 should produce None");
+    }
+
+    #[test]
+    fn section_without_colpr_has_no_column_settings() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0"><t>Plain text</t></run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.column_settings.is_none());
+    }
+
+    #[test]
+    fn parse_column_with_right_layout() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <colPr id="" type="NEWSPAPER" layout="RIGHT" colCount="2" sameSz="1" sameGap="567"/>
+                    </ctrl>
+                    <t>Right layout</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let cs = result.column_settings.unwrap();
+        assert_eq!(cs.layout_mode, ColumnLayoutMode::Right);
+    }
+
+    // ── Parse helper tests ──────────────────────────────────────
+
+    #[test]
+    fn parse_apply_page_type_values() {
+        let mut w = Vec::new();
+        let attr = "hp:header@applyPageType";
+        assert_eq!(parse_apply_page_type("BOTH", attr, &mut w), ApplyPageType::Both);
+        assert_eq!(parse_apply_page_type("EVEN", attr, &mut w), ApplyPageType::Even);
+        assert_eq!(parse_apply_page_type("ODD", attr, &mut w), ApplyPageType::Odd);
+        assert_eq!(parse_apply_page_type("Both", attr, &mut w), ApplyPageType::Both);
+        assert_eq!(parse_apply_page_type("", attr, &mut w), ApplyPageType::Both);
+        assert!(w.is_empty(), "정상·결측 값은 경고 없음: {w:?}");
+        assert_eq!(parse_apply_page_type("unknown", attr, &mut w), ApplyPageType::Both);
+        assert_eq!(w.len(), 1, "미지 값 = 경고 1건");
+    }
+
+    #[test]
+    fn parse_page_number_position_values() {
+        let mut w = Vec::new();
+        assert_eq!(parse_page_number_position("NONE", &mut w), PageNumberPosition::None);
+        assert_eq!(parse_page_number_position("TOP_LEFT", &mut w), PageNumberPosition::TopLeft);
+        assert_eq!(parse_page_number_position("TOP_CENTER", &mut w), PageNumberPosition::TopCenter);
+        assert_eq!(parse_page_number_position("TOP_RIGHT", &mut w), PageNumberPosition::TopRight);
+        assert_eq!(
+            parse_page_number_position("BOTTOM_LEFT", &mut w),
+            PageNumberPosition::BottomLeft
+        );
+        assert_eq!(
+            parse_page_number_position("BOTTOM_CENTER", &mut w),
+            PageNumberPosition::BottomCenter
+        );
+        assert_eq!(
+            parse_page_number_position("BOTTOM_RIGHT", &mut w),
+            PageNumberPosition::BottomRight
+        );
+        assert_eq!(
+            parse_page_number_position("OUTSIDE_TOP", &mut w),
+            PageNumberPosition::OutsideTop
+        );
+        assert_eq!(
+            parse_page_number_position("OUTSIDE_BOTTOM", &mut w),
+            PageNumberPosition::OutsideBottom
+        );
+        assert_eq!(parse_page_number_position("INSIDE_TOP", &mut w), PageNumberPosition::InsideTop);
+        assert_eq!(
+            parse_page_number_position("INSIDE_BOTTOM", &mut w),
+            PageNumberPosition::InsideBottom
+        );
+        assert!(w.is_empty(), "정상 값은 경고 없음: {w:?}");
+        assert_eq!(parse_page_number_position("unknown", &mut w), PageNumberPosition::TopCenter);
+        assert_eq!(w.len(), 1, "미지 값 = 경고 1건");
+    }
+
+    #[test]
+    fn parse_number_format_shared_with_header() {
+        use crate::decoder::header::parse_number_format;
+        assert_eq!(parse_number_format("DIGIT"), NumberFormatType::Digit);
+        assert_eq!(parse_number_format("CIRCLED_DIGIT"), NumberFormatType::CircledDigit);
+        assert_eq!(parse_number_format("ROMAN_CAPITAL"), NumberFormatType::RomanCapital);
+        assert_eq!(parse_number_format("ROMAN_SMALL"), NumberFormatType::RomanSmall);
+        assert_eq!(parse_number_format("LATIN_CAPITAL"), NumberFormatType::LatinCapital);
+        assert_eq!(parse_number_format("LATIN_SMALL"), NumberFormatType::LatinSmall);
+        assert_eq!(parse_number_format("HANGUL_SYLLABLE"), NumberFormatType::HangulSyllable);
+        assert_eq!(parse_number_format("HANGUL_JAMO"), NumberFormatType::HangulJamo);
+        assert_eq!(parse_number_format("HANJA_DIGIT"), NumberFormatType::HanjaDigit);
+        assert_eq!(
+            parse_number_format("CIRCLED_HANGUL_SYLLABLE"),
+            NumberFormatType::CircledHangulSyllable
+        );
+        assert_eq!(parse_number_format("unknown"), NumberFormatType::Digit);
+    }
+
+    // ── parse_hex_color ──────────────────────────────────────────
+
+    #[test]
+    fn parse_hex_color_with_hash() {
+        use hwpforge_foundation::Color;
+        let c = parse_hex_color("#FF0000").unwrap();
+        assert_eq!(c, Color::from_rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn parse_hex_color_without_hash() {
+        use hwpforge_foundation::Color;
+        let c = parse_hex_color("0000FF").unwrap();
+        assert_eq!(c, Color::from_rgb(0, 0, 255));
+    }
+
+    #[test]
+    fn parse_hex_color_black() {
+        use hwpforge_foundation::Color;
+        let c = parse_hex_color("#000000").unwrap();
+        assert_eq!(c, Color::BLACK);
+    }
+
+    #[test]
+    fn parse_hex_color_invalid_returns_none() {
+        assert!(parse_hex_color("GGGGGG").is_none(), "invalid hex must return None");
+        assert!(parse_hex_color("#FFFF").is_none(), "short hex must return None");
+        assert!(parse_hex_color("").is_none(), "empty string must return None");
+    }
+
+    // ── page_break / column_break decoding ──────────────────────
+
+    #[test]
+    fn parse_page_break() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0" pageBreak="1"><run charPrIDRef="0"><t>break</t></run></p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.paragraphs[0].page_break, "pageBreak=1 must decode as true");
+    }
+
+    #[test]
+    fn parse_column_break() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0" columnBreak="1"><run charPrIDRef="0"><t>col</t></run></p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.paragraphs[0].column_break, "columnBreak=1 must decode as true");
+    }
+
+    #[test]
+    fn parse_page_break_zero_is_false() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0" pageBreak="0"><run charPrIDRef="0"><t>normal</t></run></p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(!result.paragraphs[0].page_break, "pageBreak=0 must decode as false");
+    }
+
+    // ── Dutmal decoding ──────────────────────────────────────────
+
+    #[test]
+    fn parse_dutmal() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <dutmal posType="TOP" szRatio="50" option="0" styleIDRef="0" align="CENTER">
+                        <mainText>漢</mainText>
+                        <subText>한</subText>
+                    </dutmal>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ctrl_run = result.paragraphs[0]
+            .runs
+            .iter()
+            .find(|r| r.content.is_control())
+            .expect("expected control run");
+        match &ctrl_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Dutmal { main_text, sub_text, sz_ratio, .. } => {
+                    assert_eq!(main_text, "漢");
+                    assert_eq!(sub_text, "한");
+                    assert_eq!(*sz_ratio, 50);
+                }
+                other => panic!("expected Dutmal, got {other:?}"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    #[test]
+    fn parse_dutmal_bottom_position() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <dutmal posType="BOTTOM" szRatio="75" option="0" styleIDRef="0" align="RIGHT">
+                        <mainText>A</mainText>
+                        <subText>a</subText>
+                    </dutmal>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ctrl_run = result.paragraphs[0]
+            .runs
+            .iter()
+            .find(|r| r.content.is_control())
+            .expect("expected dutmal control");
+        match &ctrl_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Dutmal { position, align, .. } => {
+                    use hwpforge_core::control::{DutmalAlign, DutmalPosition};
+                    assert_eq!(*position, DutmalPosition::Bottom);
+                    assert_eq!(*align, DutmalAlign::Right);
+                }
+                other => panic!("expected Dutmal, got {other:?}"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    #[test]
+    fn parse_dutmal_left_position() {
+        use crate::schema::section::HxDutmal;
+        use hwpforge_core::control::DutmalPosition;
+        use hwpforge_foundation::CharShapeIndex;
+        let hx = HxDutmal {
+            pos_type: "LEFT".to_string(),
+            sz_ratio: 60,
+            option: 0,
+            style_id_ref: 0,
+            align: "LEFT".to_string(),
+            main_text: "X".to_string(),
+            sub_text: "x".to_string(),
+        };
+        let run = decode_dutmal(&hx, CharShapeIndex::new(0));
+        match &run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Dutmal { position, .. } => {
+                    assert_eq!(*position, DutmalPosition::Left);
+                }
+                _ => panic!("expected Dutmal"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    #[test]
+    fn parse_dutmal_right_position() {
+        use crate::schema::section::HxDutmal;
+        use hwpforge_core::control::DutmalPosition;
+        use hwpforge_foundation::CharShapeIndex;
+        let hx = HxDutmal {
+            pos_type: "RIGHT".to_string(),
+            sz_ratio: 60,
+            option: 0,
+            style_id_ref: 0,
+            align: "CENTER".to_string(),
+            main_text: "Y".to_string(),
+            sub_text: "y".to_string(),
+        };
+        let run = decode_dutmal(&hx, CharShapeIndex::new(0));
+        match &run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Dutmal { position, .. } => {
+                    assert_eq!(*position, DutmalPosition::Right);
+                }
+                _ => panic!("expected Dutmal"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    // ── Compose decoding ─────────────────────────────────────────
+
+    #[test]
+    fn parse_compose() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <compose circleType="CIRCLE" charSz="100" composeType="COMPOSE" charPrCnt="2" composeText="AB">
+                        <charPr prIDRef="4294967295"/>
+                        <charPr prIDRef="4294967295"/>
+                    </compose>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ctrl_run = result.paragraphs[0]
+            .runs
+            .iter()
+            .find(|r| r.content.is_control())
+            .expect("expected compose control");
+        match &ctrl_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Compose {
+                    compose_text,
+                    circle_type,
+                    char_sz,
+                    compose_type,
+                    ..
+                } => {
+                    assert_eq!(compose_text, "AB");
+                    assert_eq!(circle_type, "CIRCLE");
+                    assert_eq!(*char_sz, 100);
+                    assert_eq!(compose_type, "COMPOSE");
+                }
+                other => panic!("expected Compose, got {other:?}"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    // ── serde field control tests ──────────────────────────────────
+
+    /// Helper: find control runs in a parsed section's paragraphs.
+    fn find_controls(result: &SectionParseResult) -> Vec<&hwpforge_core::Control> {
+        result
+            .paragraphs
+            .iter()
+            .flat_map(|p| p.runs.iter())
+            .filter_map(|r| match &r.content {
+                RunContent::Control(ctrl) => Some(ctrl.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn serde_field_autonum_page() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <autoNum num="1" numType="PAGE">
+                            <autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar="" supscript="0"/>
+                        </autoNum>
+                    </ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let page_num =
+            controls.iter().find(|c| matches!(c, hwpforge_core::Control::InlinePageNumber { .. }));
+        assert!(
+            page_num.is_some(),
+            "autoNum PAGE must produce InlinePageNumber control (Wave 12n)"
+        );
+    }
+
+    #[test]
+    fn interleaved_children_preserve_document_order_in_core() {
+        // W1a 핵심 잠금: `<t>a</t><pic/><t>b</t>` 는 Core `[a, Image, b]` —
+        // 종전 by-kind 평탄화는 `[a, b, Image]` 로 재배열해 인라인 앵커를
+        // 왜곡했다 (이미지/글상자 에픽의 관문 결함).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <t>a</t>
+                    <pic id="1"><img binaryItemIDRef="image1.png" bright="0" contrast="0"/><curSz width="100" height="100"/></pic>
+                    <t>b</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let kinds: Vec<&str> = result.paragraphs[0]
+            .runs
+            .iter()
+            .map(|r| match &r.content {
+                RunContent::Text(_) | RunContent::InlineText(_) => "text",
+                RunContent::Image(_) => "image",
+                RunContent::Table(_) => "table",
+                RunContent::Control(_) => "control",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["text", "image", "text"], "문서 순서 보존");
+        assert_eq!(result.paragraphs[0].text_content(), "ab");
+    }
+
+    #[test]
+    fn serde_ctrl_newnum_page_produces_new_number() {
+        // F1b 한컴 실측 (rules-newnum2 section1.xml): 새 번호 지정은 run 안
+        // `<hp:ctrl><hp:newNum num="7" numType="PAGE"/></hp:ctrl>` 자기닫힘.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl><newNum num="7" numType="PAGE"/></ctrl>
+                    <t>2구역 본문 시작</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let new_num = controls.iter().find_map(|c| match c {
+            hwpforge_core::Control::NewNumber { kind, number } => Some((*kind, *number)),
+            _ => None,
+        });
+        assert_eq!(
+            new_num,
+            Some((hwpforge_core::control::NewNumberKind::Page, 7)),
+            "newNum PAGE must produce Control::NewNumber"
+        );
+    }
+
+    #[test]
+    fn serde_ctrl_newnum_unknown_numtype_carries_unknown_kind() {
+        // 미지 numType 은 타입을 지어내지 않고 Unknown 으로 carry (인코더 스킵).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl><newNum num="3" numType="FUTURE_KIND"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        assert!(controls.iter().any(|c| matches!(
+            c,
+            hwpforge_core::Control::NewNumber {
+                kind: hwpforge_core::control::NewNumberKind::Unknown,
+                number: 3
+            }
+        )));
+    }
+
+    #[test]
+    fn serde_ctrl_pagehiding_produces_page_hiding() {
+        // F2-① 한컴 실측 (rules-pagehide section0.xml): 쪽번호만 감춤.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl><pageHiding hideHeader="0" hideFooter="0" hideMasterPage="0" hideBorder="0" hideFill="0" hidePageNum="1"/></ctrl>
+                    <t>2쪽 본문</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        assert!(
+            controls.iter().any(|c| matches!(
+                c,
+                hwpforge_core::Control::PageHiding {
+                    hide_page_num: true,
+                    hide_header: false,
+                    hide_fill: false,
+                    ..
+                }
+            )),
+            "pageHiding must produce Control::PageHiding"
+        );
+    }
+
+    #[test]
+    fn serde_field_summary_modifiedtime() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin id="0" type="SUMMERY" name="" editable="1" dirty="0" zorder="-1" fieldid="628321650" metaTag="">
+                            <parameters cnt="3" name="">
+                                <integerParam name="Prop">8</integerParam>
+                                <stringParam name="Command">$modifiedtime</stringParam>
+                                <stringParam name="Property">$modifiedtime</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t>2026-03-06</t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628321650"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let date_ctrl = controls.iter().find(|c| {
+            matches!(c, hwpforge_core::Control::Field { field_type, .. }
+                if *field_type == hwpforge_foundation::FieldType::ModifiedTime)
+        });
+        assert!(
+            date_ctrl.is_some(),
+            "SUMMERY/$modifiedtime must decode as FieldType::ModifiedTime"
+        );
+    }
+
+    #[test]
+    fn serde_field_summary_createtime() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin id="0" type="SUMMERY" name="" editable="1" dirty="0" zorder="-1" fieldid="628321650" metaTag="">
+                            <parameters cnt="3" name="">
+                                <integerParam name="Prop">8</integerParam>
+                                <stringParam name="Command">$createtime</stringParam>
+                                <stringParam name="Property">$createtime</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t> </t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628321650"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let time_ctrl = controls.iter().find(|c| {
+            matches!(c, hwpforge_core::Control::Field { field_type, .. }
+                if *field_type == hwpforge_foundation::FieldType::CreatedTime)
+        });
+        assert!(time_ctrl.is_some(), "SUMMERY/$createtime must decode as FieldType::CreatedTime");
+    }
+
+    #[test]
+    fn serde_field_summary_author() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin id="0" type="SUMMERY" name="" editable="1" dirty="0" zorder="-1" fieldid="628321650" metaTag="">
+                            <parameters cnt="3" name="">
+                                <integerParam name="Prop">8</integerParam>
+                                <stringParam name="Command">$author</stringParam>
+                                <stringParam name="Property">$author</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t> </t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628321650"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let doc_ctrl = controls.iter().find(|c| {
+            matches!(c, hwpforge_core::Control::Field { field_type, .. }
+                if *field_type == hwpforge_foundation::FieldType::Author)
+        });
+        assert!(doc_ctrl.is_some(), "SUMMERY/$author must decode as FieldType::Author");
+    }
+
+    #[test]
+    fn serde_field_summary_lastsaveby() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin id="0" type="SUMMERY" name="" editable="1" dirty="0" zorder="-1" fieldid="628321650" metaTag="">
+                            <parameters cnt="3" name="">
+                                <integerParam name="Prop">8</integerParam>
+                                <stringParam name="Command">$lastsaveby</stringParam>
+                                <stringParam name="Property">$lastsaveby</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t> </t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628321650"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let ui_ctrl = controls.iter().find(|c| {
+            matches!(c, hwpforge_core::Control::Field { field_type, .. }
+                if *field_type == hwpforge_foundation::FieldType::LastSavedBy)
+        });
+        assert!(ui_ctrl.is_some(), "SUMMERY/$lastsaveby must decode as FieldType::LastSavedBy");
+    }
+
+    // ── Wave 12n Phase 2 Step 7 — decoder fallback / Title gates ────
+
+    #[test]
+    fn serde_field_summary_title() {
+        // Wave 12n new token: $title → FieldType::Title. Without this
+        // gate, a future decoder refactor could silently drop the
+        // mapping and downgrade titles to UnknownSummary.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin id="0" type="SUMMERY" name="" editable="1" dirty="0" zorder="-1" fieldid="628321650" metaTag="">
+                            <parameters cnt="3" name="">
+                                <integerParam name="Prop">8</integerParam>
+                                <stringParam name="Command">$title</stringParam>
+                                <stringParam name="Property">$title</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t> </t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628321650"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let title_ctrl = controls.iter().find(|c| {
+            matches!(c, hwpforge_core::Control::Field { field_type, .. }
+                if *field_type == hwpforge_foundation::FieldType::Title)
+        });
+        assert!(title_ctrl.is_some(), "SUMMERY/$title must decode as FieldType::Title");
+    }
+
+    #[test]
+    fn serde_field_summary_unknown_token_falls_back() {
+        // Unknown SUMMERY tokens must NOT be silently dropped — they
+        // carry through as UnknownSummary so round-trips preserve the
+        // original $token (see encoder/section.rs lossy_unknown_summary_*).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin id="0" type="SUMMERY" name="" editable="1" dirty="0" zorder="-1" fieldid="628321650" metaTag="">
+                            <parameters cnt="3" name="">
+                                <integerParam name="Prop">8</integerParam>
+                                <stringParam name="Command">$company</stringParam>
+                                <stringParam name="Property">$company</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t> </t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628321650"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let unknown =
+            controls.iter().find(|c| matches!(c, hwpforge_core::Control::UnknownSummary { .. }));
+        assert!(unknown.is_some(), "unknown SUMMERY token must fall back to UnknownSummary");
+        if let Some(hwpforge_core::Control::UnknownSummary { token, .. }) = unknown {
+            assert_eq!(token, "$company", "raw $token must be preserved verbatim");
+        }
+    }
+
+    #[test]
+    fn serde_field_autonum_total_page() {
+        // Wave 12n architect review CRITICAL gate: numType="TOTAL_PAGE"
+        // must NOT collapse to CurrentPage. The decoder maps it back to
+        // InlinePageKind::TotalPages so encoder→decoder lossless tests
+        // can pin equality.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <autoNum num="2" numType="TOTAL_PAGE">
+                            <autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar="" supscript="0"/>
+                        </autoNum>
+                    </ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let total = controls.iter().find(|c| {
+            matches!(
+                c,
+                hwpforge_core::Control::InlinePageNumber {
+                    kind: hwpforge_core::control::InlinePageKind::TotalPages,
+                    ..
+                }
+            )
+        });
+        assert!(
+            total.is_some(),
+            "autoNum TOTAL_PAGE must produce InlinePageNumber{{TotalPages}} (NOT CurrentPage)"
+        );
+    }
+
+    #[test]
+    fn serde_field_autonum_unknown_num_type_skipped() {
+        // Unknown numType (e.g. FOOTNOTE) must not fabricate a
+        // CurrentPage InlinePageNumber. Decoder silently skips so the
+        // semantic is not invented; matches the encoder skip path for
+        // InlinePageKind::Unknown.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <autoNum num="3" numType="FOOTNOTE">
+                            <autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar="" supscript="0"/>
+                        </autoNum>
+                    </ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let page =
+            controls.iter().find(|c| matches!(c, hwpforge_core::Control::InlinePageNumber { .. }));
+        assert!(
+            page.is_none(),
+            "unknown autoNum numType must not produce InlinePageNumber (no fabrication)"
+        );
+    }
+
+    #[test]
+    fn serde_field_crossref() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin type="CROSSREF" editable="false" dirty="false" zorder="-1" fieldid="0" name="">
+                            <parameters cnt="5" name="">
+                                <stringParam name="RefPath">?#mybook</stringParam>
+                                <stringParam name="RefType">CURRENT</stringParam>
+                                <stringParam name="RefContentType">PAGE_NUMBER</stringParam>
+                                <booleanParam name="RefHyperLink">true</booleanParam>
+                                <stringParam name="RefOpenType">HYPERLINK_JUMP_DONTCARE</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t>mybook</t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="0"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let crossref =
+            controls.iter().find(|c| matches!(c, hwpforge_core::Control::CrossRef { .. }));
+        assert!(crossref.is_some(), "CROSSREF field must produce CrossRef control");
+        if let Some(hwpforge_core::Control::CrossRef { target, as_hyperlink, .. }) = crossref {
+            assert_eq!(target.as_display(), "mybook", "target.as_display() must strip ?# prefix");
+            assert!(*as_hyperlink, "RefHyperLink=true must decode as as_hyperlink=true");
+        }
+    }
+
+    #[test]
+    fn crossref_refpath_object_envelope_lifts_object_id() {
+        // E6 Wave 0 audit fix: Hancom-canonical RefPath wire is wrapped in a
+        // `?…;` envelope (`?#<instId>;` for object targets — exactly what our
+        // encoder emits). The decoder must unwrap the envelope before the
+        // `#<u64>` boundary lift; the old `trim_start_matches("?#")` left the
+        // trailing `;` in place so Object lifting never fired and every
+        // decode→encode cycle accumulated `?`/`;` (16/53 corpus fixtures).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin type="CROSSREF" editable="false" dirty="false" zorder="-1" fieldid="628650598" name="">
+                            <parameters cnt="5" name="">
+                                <stringParam name="RefPath">?#1108165592;</stringParam>
+                                <stringParam name="RefType">TARGET_TABLE</stringParam>
+                                <stringParam name="RefContentType">PAGE_NUMBER</stringParam>
+                                <booleanParam name="RefHyperLink">false</booleanParam>
+                                <stringParam name="RefOpenType">HWPHYPERLINK_JUMP_CURRENTTAB</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t>1</t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628650598"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let crossref =
+            controls.iter().find(|c| matches!(c, hwpforge_core::Control::CrossRef { .. }));
+        assert!(crossref.is_some(), "CROSSREF field must produce CrossRef control");
+        if let Some(hwpforge_core::Control::CrossRef { target, .. }) = crossref {
+            assert_eq!(
+                *target,
+                hwpforge_core::control::RefTarget::Object(hwpforge_core::ObjectId::new(1108165592)),
+                "`?#<u64>;` RefPath must unwrap the envelope and lift to Object"
+            );
+        }
+    }
+
+    #[test]
+    fn crossref_refpath_bookmark_envelope_strips_wrapper() {
+        // Bookmark form of the same envelope bug: `?<name>;` must decode to
+        // Name("<name>") — the old code kept the wrapper verbatim, so the
+        // encoder's re-wrap produced `??<name>;;` on every cycle.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin type="CROSSREF" editable="false" dirty="false" zorder="-1" fieldid="628650598" name="">
+                            <parameters cnt="5" name="">
+                                <stringParam name="RefPath">?target1;</stringParam>
+                                <stringParam name="RefType">TARGET_BOOKMARK</stringParam>
+                                <stringParam name="RefContentType">PAGE_NUMBER</stringParam>
+                                <booleanParam name="RefHyperLink">true</booleanParam>
+                                <stringParam name="RefOpenType">HWPHYPERLINK_JUMP_CURRENTTAB</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t>1</t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="628650598"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let crossref =
+            controls.iter().find(|c| matches!(c, hwpforge_core::Control::CrossRef { .. }));
+        assert!(crossref.is_some(), "CROSSREF field must produce CrossRef control");
+        if let Some(hwpforge_core::Control::CrossRef { target, .. }) = crossref {
+            assert_eq!(
+                *target,
+                hwpforge_core::control::RefTarget::Name("target1".to_string()),
+                "`?<name>;` bookmark RefPath must unwrap to the bare name"
+            );
+        }
+    }
+
+    #[test]
+    fn serde_field_bookmark_self_closing() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin type="BOOKMARK" editable="false" dirty="false" zorder="-1" fieldid="0" name="spanmark"/>
+                    </ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let bm = controls.iter().find(|c| {
+            matches!(
+                c,
+                hwpforge_core::Control::Bookmark {
+                    bookmark_type: hwpforge_foundation::BookmarkType::SpanStart,
+                    ..
+                }
+            )
+        });
+        assert!(bm.is_some(), "self-closing BOOKMARK fieldBegin must produce SpanStart");
+        if let Some(hwpforge_core::Control::Bookmark { name, .. }) = bm {
+            assert_eq!(name, "spanmark");
+        }
+    }
+
+    #[test]
+    fn serde_field_hyperlink() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin type="HYPERLINK" editable="false" dirty="false" zorder="-1" fieldid="0" name="">
+                            <parameters cnt="4" name="">
+                                <stringParam name="Path">https://example.com</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t>link text</t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="0"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let hyperlink =
+            controls.iter().find(|c| matches!(c, hwpforge_core::Control::Hyperlink { .. }));
+        assert!(hyperlink.is_some(), "HYPERLINK field must produce Hyperlink control");
+        if let Some(hwpforge_core::Control::Hyperlink { url, text, .. }) = hyperlink {
+            assert_eq!(url, "https://example.com");
+            assert_eq!(text, "link text", "hyperlink text must be captured from run");
+        }
+    }
+
+    #[test]
+    fn serde_field_memo() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin type="MEMO" editable="false" dirty="false" zorder="-1" fieldid="0" name="">
+                            <parameters cnt="2" name="">
+                                <integerParam name="MemoShapeID">0</integerParam>
+                                <stringParam name="MemoType">DEFAULT</stringParam>
+                            </parameters>
+                            <subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"
+                                     linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0">
+                                <p paraPrIDRef="0"><run charPrIDRef="0"><t>memo content</t></run></p>
+                            </subList>
+                        </fieldBegin>
+                    </ctrl>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="0"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        let memo = controls.iter().find(|c| matches!(c, hwpforge_core::Control::Memo { .. }));
+        assert!(memo.is_some(), "MEMO field must produce Memo control");
+        if let Some(hwpforge_core::Control::Memo { content, .. }) = memo {
+            assert_eq!(content.len(), 1, "memo should have 1 paragraph from subList");
+            assert_eq!(
+                content[0].runs[0].content.as_text(),
+                Some("memo content"),
+                "memo body text must be decoded from subList"
+            );
+        }
+    }
+
+    #[test]
+    fn serde_field_empty_xml_no_controls() {
+        let xml =
+            r#"<sec><p paraPrIDRef="0"><run charPrIDRef="0"><t>no fields</t></run></p></sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let controls = find_controls(&result);
+        assert!(controls.is_empty(), "plain text produces no field controls");
+    }
+
+    #[test]
+    fn serde_field_stays_in_correct_paragraph() {
+        // Field controls should stay in the paragraph they belong to, not get
+        // dumped into paragraph 0 like the old extract_field_controls() did.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0"><run charPrIDRef="0"><t>First paragraph</t></run></p>
+            <p paraPrIDRef="1">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <fieldBegin type="HYPERLINK" editable="false" dirty="false" zorder="-1" fieldid="0" name="">
+                            <parameters cnt="1" name="">
+                                <stringParam name="Path">https://example.com</stringParam>
+                            </parameters>
+                        </fieldBegin>
+                    </ctrl>
+                    <t>link</t>
+                    <ctrl><fieldEnd beginIDRef="0" fieldid="0"/></ctrl>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        // First paragraph should have no controls
+        let p0_controls: Vec<_> =
+            result.paragraphs[0].runs.iter().filter(|r| r.content.is_control()).collect();
+        assert!(p0_controls.is_empty(), "first paragraph must have no controls");
+        // Second paragraph should have the hyperlink control
+        let p1_controls: Vec<_> =
+            result.paragraphs[1].runs.iter().filter(|r| r.content.is_control()).collect();
+        assert_eq!(p1_controls.len(), 1, "second paragraph must have 1 control");
+    }
+
+    // ── Visibility decoding via secPr ────────────────────────────
+
+    #[test]
+    fn extract_visibility_from_sec_pr() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <visibility hideFirstHeader="1" hideFirstFooter="0" hideFirstMasterPage="0"
+                                    border="HIDE_ALL" fill="SHOW_ODD" hideFirstPageNum="1"
+                                    hideFirstEmptyLine="0" showLineNumber="1"/>
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="4252" footer="4252" gutter="0"
+                                    left="8504" right="8504" top="5668" bottom="4252"/>
+                        </pagePr>
+                    </secPr>
+                    <t>body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let vis = result.visibility.expect("should have visibility");
+        assert!(vis.hide_first_header, "hideFirstHeader=1 must decode as true");
+        assert!(!vis.hide_first_footer);
+        assert!(vis.hide_first_page_num);
+        assert!(vis.show_line_number);
+        use hwpforge_foundation::ShowMode;
+        assert_eq!(vis.border, ShowMode::HideAll);
+        assert_eq!(vis.fill, ShowMode::ShowOdd);
+    }
+
+    #[test]
+    fn no_visibility_in_sec_pr_gives_none() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="4252" footer="4252" gutter="0"
+                                    left="8504" right="8504" top="5668" bottom="4252"/>
+                        </pagePr>
+                    </secPr>
+                    <t>body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(result.visibility.is_none(), "absent visibility must give None");
+    }
+
+    // ── LineNumberShape decoding ─────────────────────────────────
+
+    #[test]
+    fn extract_line_number_shape_from_sec_pr() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <lineNumberShape restartType="PAGE" countBy="5" distance="1000" startNumber="3"/>
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="4252" footer="4252" gutter="0"
+                                    left="8504" right="8504" top="5668" bottom="4252"/>
+                        </pagePr>
+                    </secPr>
+                    <t>body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let lns = result.line_number_shape.expect("should have line_number_shape");
+        assert_eq!(lns.restart_type, 1, "PAGE restart_type must be 1");
+        assert_eq!(lns.count_by, 5);
+        assert_eq!(lns.distance.as_i32(), 1000);
+        assert_eq!(lns.start_number, 3);
+    }
+
+    // ── 미지 enum 경고 표면화 (W5-α M4 — 증거 세탁 방지) ─────────
+
+    /// 3차 평결(ON_SECTION 무음 정규화): 비기본 note 번호 정책은 인코더가
+    /// `CONTINUOUS` 고정값으로 재생성한다 — 디코드 시점에 경고를 내야
+    /// 무음 정책 변경이 아니다 (warning-first).
+    #[test]
+    fn on_section_note_policy_surfaces_warning() {
+        use crate::decoder::DecodeWarning;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <footNotePr>
+                            <autoNumFormat type="DIGIT" suffixChar=")"/>
+                            <numbering type="ON_SECTION" newNum="1"/>
+                        </footNotePr>
+                    </secPr>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(
+            result.warnings.iter().any(|w| matches!(
+                w,
+                DecodeWarning::UnknownEnumValue { attribute, raw, fallback }
+                    if *attribute == "hp:footNotePr/hp:numbering@type"
+                        && raw == "ON_SECTION"
+                        && *fallback == "CONTINUOUS"
+            )),
+            "ON_SECTION 정책이 무경고로 지나가면 무음 정규화: {:?}",
+            result.warnings
+        );
+    }
+
+    /// 4차 평결 Medium: `numbering@newNum` 은 `xs:positiveInteger` 라 u32
+    /// 상한을 넘는 schema-valid 값이 올 수 있다 — typed 파싱으로 섹션
+    /// 디코드가 통째로 실패하면 신규 호환성 회귀다 (newNum 은 파싱하지
+    /// 않는 게 계약).
+    #[test]
+    fn huge_new_num_does_not_fail_section_decode() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <footNotePr>
+                            <numbering type="CONTINUOUS" newNum="4294967296"/>
+                        </footNotePr>
+                    </secPr>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new());
+        assert!(result.is_ok(), "u32 초과 newNum 으로 디코드가 죽으면 안 됨: {result:?}");
+    }
+
+    /// 4차 평결 Low: 명시적 `type=""` 는 결측과 달리 비정상 명시값 — 경고를
+    /// 우회하면 안 된다.
+    #[test]
+    fn explicit_empty_note_policy_type_warns() {
+        use crate::decoder::DecodeWarning;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <footNotePr><numbering type="" newNum="1"/></footNotePr>
+                    </secPr>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(
+            result.warnings.iter().any(|w| matches!(w,
+                DecodeWarning::UnknownEnumValue { attribute, raw, .. }
+                    if *attribute == "hp:footNotePr/hp:numbering@type" && raw.is_empty())),
+            "explicit 빈 type 은 경고 우회 불가: {:?}",
+            result.warnings
+        );
+    }
+
+    /// 기본(CONTINUOUS)·결측 정책은 경고 없음 — 전 corpus 가 시끄러워지면
+    /// 경고 채널이 죽는다.
+    #[test]
+    fn continuous_note_policy_does_not_warn() {
+        use crate::decoder::DecodeWarning;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <footNotePr>
+                            <numbering type="CONTINUOUS" newNum="1"/>
+                        </footNotePr>
+                        <endNotePr/>
+                    </secPr>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert!(
+            !result
+                .warnings
+                .iter()
+                .any(|w| matches!(w, DecodeWarning::UnknownEnumValue { attribute, .. }
+                    if attribute.contains("NotePr"))),
+            "기본 정책에 경고가 나면 오탐: {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn unknown_apply_page_type_surfaces_warning_and_keeps_fallback() {
+        use crate::decoder::DecodeWarning;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <header applyPageType="WEIRD_VALUE" id="1">
+                            <subList id="" textDirection="HORIZONTAL">
+                                <p paraPrIDRef="0"><run charPrIDRef="0"><t>H</t></run></p>
+                            </subList>
+                        </header>
+                    </ctrl>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        // 기존 동작(Both 폴백)은 유지하되, 렌더러가 원본이 unknown 이었음을
+        // 알 수 있게 경고를 표면화한다 (디코더의 증거 세탁 금지).
+        assert_eq!(result.headers[0].apply_page_type, ApplyPageType::Both);
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        let DecodeWarning::UnknownEnumValue { attribute, raw, fallback } = &result.warnings[0]
+        else {
+            panic!("expected UnknownEnumValue, got: {:?}", result.warnings[0]);
+        };
+        assert_eq!(*attribute, "hp:header@applyPageType");
+        assert_eq!(raw, "WEIRD_VALUE");
+        assert_eq!(*fallback, "BOTH");
+    }
+
+    #[test]
+    fn absent_enum_attributes_do_not_warn() {
+        // 속성 결측(빈 문자열) = 기본값 적용은 정상 — 경고 없음.
+        // applyPageType·subList vertAlign·startNum pageStartsOn 전부 결측인
+        // 구성 (독립 리뷰 Low 4 상환 — applyPageType 단독 커버리지 확장).
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <startNum page="0" pic="0" tbl="0" equation="0"/>
+                    </secPr>
+                    <ctrl>
+                        <header id="1">
+                            <subList id="" textDirection="HORIZONTAL">
+                                <p paraPrIDRef="0"><run charPrIDRef="0"><t>H</t></run></p>
+                            </subList>
+                        </header>
+                    </ctrl>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.headers[0].apply_page_type, ApplyPageType::Both);
+        assert_eq!(
+            result.headers[0].vert_align,
+            hwpforge_foundation::VerticalAlign::Top,
+            "vertAlign 결측 = Top 기본"
+        );
+        assert_eq!(
+            result.begin_num.expect("begin_num").page_starts_on,
+            hwpforge_core::section::PageStartsOn::Both,
+            "pageStartsOn 결측 = Both 기본"
+        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    #[test]
+    fn unknown_page_num_enums_surface_warnings() {
+        use crate::decoder::DecodeWarning;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <pageNum pos="MIDDLE_EARTH" formatType="KLINGON" sideChar=""/>
+                    </ctrl>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let unknowns: Vec<&'static str> = result
+            .warnings
+            .iter()
+            .map(|w| {
+                let DecodeWarning::UnknownEnumValue { attribute, .. } = w else {
+                    panic!("expected UnknownEnumValue, got: {w:?}");
+                };
+                *attribute
+            })
+            .collect();
+        assert!(unknowns.contains(&"hp:pageNum@pos"), "{unknowns:?}");
+        assert!(unknowns.contains(&"hp:pageNum@formatType"), "{unknowns:?}");
+    }
+
+    // ── 머리말 subList 기하 승격 (W5-α H1) ───────────────────────
+
+    #[test]
+    fn header_sublist_geometry_survives_decode() {
+        use hwpforge_foundation::VerticalAlign;
+        // R6 밴드 재생의 입력: 일반 꼬리말은 vertAlign=BOTTOM + 빈 간격
+        // 문단을 쓴다 (연구 실측 09-HEADER_FOOTER_PAGENUM_RESEARCH.md) —
+        // 디코더가 컨테이너 기하를 버리면 렌더가 재현할 수 없다.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <header applyPageType="BOTH" id="1">
+                            <subList id="" textDirection="HORIZONTAL" vertAlign="BOTTOM"
+                                     textWidth="42520" textHeight="4252">
+                                <p paraPrIDRef="0"><run charPrIDRef="0"><t>H</t></run></p>
+                            </subList>
+                        </header>
+                    </ctrl>
+                    <t>Body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let header = &result.headers[0];
+        assert_eq!(header.vert_align, VerticalAlign::Bottom);
+        assert_eq!(header.text_width.as_i32(), 42520);
+        assert_eq!(header.text_height.as_i32(), 4252);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    // ── startNum pageStartsOn decoding (W5-α C2) ─────────────────
+
+    #[test]
+    fn start_num_page_starts_on_survives_decode() {
+        use hwpforge_core::section::PageStartsOn;
+        // pageStartsOn 은 스키마가 이미 파싱하는데 디코더가 폐기했다
+        // (Codex C2) — 쪽번호 홀짝 강제 시작은 W5-b PageIdentity 의 입력.
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <startNum pageStartsOn="EVEN" page="5" pic="1" tbl="1" equation="1"/>
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="4252" footer="4252" gutter="0"
+                                    left="8504" right="8504" top="5668" bottom="4252"/>
+                        </pagePr>
+                    </secPr>
+                    <t>body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let bn = result.begin_num.expect("should have begin_num");
+        assert_eq!(bn.page_starts_on, PageStartsOn::Even, "pageStartsOn 폐기 금지");
+        assert_eq!(bn.page, 5);
+    }
+
+    fn make_empty_sec_pr() -> crate::schema::section::HxSecPr {
+        use crate::schema::section::HxSecPr;
+        HxSecPr {
+            text_direction: String::new(),
+            master_page_cnt: 0,
+            visibility: None,
+            line_number_shape: None,
+            page_pr: None,
+            page_border_fills: vec![],
+            start_num: None,
+            foot_note_pr: None,
+            end_note_pr: None,
+        }
+    }
+
+    #[test]
+    fn extract_line_number_shape_section_type() {
+        use crate::schema::section::HxLineNumberShape;
+        let mut sec_pr = make_empty_sec_pr();
+        sec_pr.line_number_shape = Some(HxLineNumberShape {
+            restart_type: "SECTION".to_string(),
+            count_by: 10,
+            distance: 2000,
+            start_number: 1,
+        });
+        let lns = extract_line_number_shape(&sec_pr).unwrap();
+        assert_eq!(lns.restart_type, 2, "SECTION restart_type must be 2");
+    }
+
+    #[test]
+    fn extract_line_number_shape_continuous_type() {
+        use crate::schema::section::HxLineNumberShape;
+        let mut sec_pr = make_empty_sec_pr();
+        sec_pr.line_number_shape = Some(HxLineNumberShape {
+            restart_type: "CONTINUOUS".to_string(),
+            count_by: 1,
+            distance: 0,
+            start_number: 0,
+        });
+        let lns = extract_line_number_shape(&sec_pr).unwrap();
+        assert_eq!(lns.restart_type, 0, "CONTINUOUS restart_type must be 0");
+    }
+
+    // ── PageBorderFillEntry decoding ─────────────────────────────
+
+    #[test]
+    fn extract_page_border_fills_from_sec_pr() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="4252" footer="4252" gutter="0"
+                                    left="8504" right="8504" top="5668" bottom="4252"/>
+                        </pagePr>
+                        <pageBorderFill type="BOTH" borderFillIDRef="2" textBorder="PAPER" headerInside="1" footerInside="0" fillArea="PAGE">
+                            <offset left="500" right="600" top="700" bottom="800"/>
+                        </pageBorderFill>
+                    </secPr>
+                    <t>body</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let fills = result.page_border_fills.expect("should have page_border_fills");
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].apply_type, "BOTH");
+        assert_eq!(fills[0].border_fill_id, 2);
+        assert!(fills[0].header_inside, "headerInside=1 must be true");
+        assert!(!fills[0].footer_inside, "footerInside=0 must be false");
+        assert_eq!(fills[0].fill_area, "PAGE");
+        assert_eq!(fills[0].offset[0].as_i32(), 500); // left
+    }
+
+    #[test]
+    fn empty_page_border_fills_gives_none() {
+        let sec_pr = make_empty_sec_pr();
+        assert!(extract_page_border_fills(&sec_pr).is_none(), "empty list must give None");
+    }
+
+    // ── Landscape decoding (reversed semantics) ──────────────────
+
+    #[test]
+    fn narrowly_decodes_as_landscape_true() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="NARROWLY" width="59528" height="84188">
+                            <margin header="0" footer="0" gutter="0" left="0" right="0" top="0" bottom="0"/>
+                        </pagePr>
+                    </secPr>
+                    <t>landscape</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ps = result.page_settings.unwrap();
+        assert!(ps.landscape, "NARROWLY must decode as landscape=true");
+    }
+
+    #[test]
+    fn widely_decodes_as_landscape_false() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="0" footer="0" gutter="0" left="0" right="0" top="0" bottom="0"/>
+                        </pagePr>
+                    </secPr>
+                    <t>portrait</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ps = result.page_settings.unwrap();
+        assert!(!ps.landscape, "WIDELY must decode as landscape=false");
+    }
+
+    // ── Gutter type decoding ─────────────────────────────────────
+
+    #[test]
+    fn gutter_type_left_right_decodes() {
+        use hwpforge_foundation::GutterType;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188" gutterType="LEFT_RIGHT">
+                            <margin header="0" footer="0" gutter="0" left="0" right="0" top="0" bottom="0"/>
+                        </pagePr>
+                    </secPr>
+                    <t>gutter</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ps = result.page_settings.unwrap();
+        assert_eq!(ps.gutter_type, GutterType::LeftRight);
+    }
+
+    #[test]
+    fn gutter_type_top_only_decodes() {
+        use hwpforge_foundation::GutterType;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188" gutterType="TOP_ONLY">
+                            <margin header="0" footer="0" gutter="0" left="0" right="0" top="0" bottom="0"/>
+                        </pagePr>
+                    </secPr>
+                    <t>gutter</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ps = result.page_settings.unwrap();
+        assert_eq!(ps.gutter_type, GutterType::TopOnly);
+    }
+
+    #[test]
+    fn gutter_type_top_bottom_decodes() {
+        use hwpforge_foundation::GutterType;
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="HORIZONTAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188" gutterType="TOP_BOTTOM">
+                            <margin header="0" footer="0" gutter="0" left="0" right="0" top="0" bottom="0"/>
+                        </pagePr>
+                    </secPr>
+                    <t>gutter</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let ps = result.page_settings.unwrap();
+        assert_eq!(ps.gutter_type, GutterType::TopBottom);
+    }
+
+    // ── Sublist nesting depth limit ──────────────────────────────
+
+    #[test]
+    fn sublist_nesting_depth_exceeded_returns_error() {
+        use crate::schema::section::{HxParagraph, HxSubList};
+        let sub_list = HxSubList {
+            id: String::new(),
+            text_direction: "HORIZONTAL".to_string(),
+            line_wrap: "BREAK".to_string(),
+            vert_align: "TOP".to_string(),
+            link_list_id_ref: 0,
+            link_list_next_id_ref: 0,
+            text_width: 0,
+            text_height: 0,
+            has_text_ref: 0,
+            has_num_ref: 0,
+            paragraphs: vec![HxParagraph::default()],
+        };
+        let err = decode_sublist_paragraphs(&sub_list, MAX_NESTING_DEPTH, &mut DecodeCtx::new(0))
+            .unwrap_err();
+        match &err {
+            crate::error::HwpxError::InvalidStructure { detail } => {
+                assert!(detail.contains("nesting depth"), "error must mention nesting depth");
+            }
+            _ => panic!("expected InvalidStructure, got: {err:?}"),
+        }
+    }
+
+    // ── Bookmark (Point) decoding ────────────────────────────────
+
+    #[test]
+    fn parse_bookmark_point_ctrl() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <bookmark name="bk1"/>
+                    </ctrl>
+                    <t>text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let bm_run = result.paragraphs[0]
+            .runs
+            .iter()
+            .find(|r| r.content.is_control())
+            .expect("expected bookmark control run");
+        match &bm_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Bookmark { name, bookmark_type } => {
+                    assert_eq!(name, "bk1");
+                    assert_eq!(*bookmark_type, hwpforge_foundation::BookmarkType::Point);
+                }
+                other => panic!("expected Bookmark, got {other:?}"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    // ── IndexMark decoding ───────────────────────────────────────
+
+    #[test]
+    fn parse_indexmark_ctrl() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <ctrl>
+                        <indexmark>
+                            <firstKey>주항목</firstKey>
+                            <secondKey>부항목</secondKey>
+                        </indexmark>
+                    </ctrl>
+                    <t>text</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        let im_run = result.paragraphs[0]
+            .runs
+            .iter()
+            .find(|r| r.content.is_control())
+            .expect("expected indexmark control run");
+        match &im_run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::IndexMark { primary, secondary } => {
+                    assert_eq!(primary, "주항목");
+                    assert_eq!(secondary.as_deref(), Some("부항목"));
+                }
+                other => panic!("expected IndexMark, got {other:?}"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    // ── text_direction decoding ──────────────────────────────────
+
+    #[test]
+    fn vertical_text_direction_decodes() {
+        let xml = r#"<sec>
+            <p paraPrIDRef="0">
+                <run charPrIDRef="0">
+                    <secPr textDirection="VERTICAL">
+                        <pagePr landscape="WIDELY" width="59528" height="84188">
+                            <margin header="0" footer="0" gutter="0" left="0" right="0" top="0" bottom="0"/>
+                        </pagePr>
+                    </secPr>
+                    <t>세로</t>
+                </run>
+            </p>
+        </sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).unwrap();
+        assert_eq!(result.text_direction, TextDirection::Vertical);
+    }
+
+    // ── Caption decoding ─────────────────────────────────────────
+
+    #[test]
+    fn convert_hx_caption_left_side() {
+        use crate::schema::section::{HxCaption, HxSubList};
+        let hx = HxCaption {
+            side: "LEFT".to_string(),
+            full_sz: 0,
+            width: 5000,
+            gap: 850,
+            last_width: 10000,
+            sub_list: HxSubList {
+                id: String::new(),
+                text_direction: "HORIZONTAL".to_string(),
+                line_wrap: "BREAK".to_string(),
+                vert_align: "TOP".to_string(),
+                link_list_id_ref: 0,
+                link_list_next_id_ref: 0,
+                text_width: 0,
+                text_height: 0,
+                has_text_ref: 0,
+                has_num_ref: 0,
+                paragraphs: vec![],
+            },
+        };
+        let caption = convert_hx_caption(&hx, 0, &mut DecodeCtx::new(0)).unwrap();
+        use hwpforge_core::caption::CaptionSide;
+        assert_eq!(caption.side, CaptionSide::Left);
+        assert_eq!(caption.width.unwrap().as_i32(), 5000);
+        assert_eq!(caption.gap.as_i32(), 850);
+    }
+
+    #[test]
+    fn convert_hx_caption_right_side() {
+        use crate::schema::section::{HxCaption, HxSubList};
+        let hx = HxCaption {
+            side: "RIGHT".to_string(),
+            full_sz: 0,
+            width: 0, // zero width → None
+            gap: 0,
+            last_width: 0,
+            sub_list: HxSubList {
+                id: String::new(),
+                text_direction: "HORIZONTAL".to_string(),
+                line_wrap: "BREAK".to_string(),
+                vert_align: "TOP".to_string(),
+                link_list_id_ref: 0,
+                link_list_next_id_ref: 0,
+                text_width: 0,
+                text_height: 0,
+                has_text_ref: 0,
+                has_num_ref: 0,
+                paragraphs: vec![],
+            },
+        };
+        let caption = convert_hx_caption(&hx, 0, &mut DecodeCtx::new(0)).unwrap();
+        use hwpforge_core::caption::CaptionSide;
+        assert_eq!(caption.side, CaptionSide::Right);
+        assert!(caption.width.is_none(), "zero width must decode as None");
+    }
+
+    #[test]
+    fn convert_hx_caption_top_and_bottom() {
+        use crate::schema::section::{HxCaption, HxSubList};
+        use hwpforge_core::caption::CaptionSide;
+
+        let make_caption = |side: &str| HxCaption {
+            side: side.to_string(),
+            full_sz: 0,
+            width: 0,
+            gap: 0,
+            last_width: 0,
+            sub_list: HxSubList {
+                id: String::new(),
+                text_direction: "HORIZONTAL".to_string(),
+                line_wrap: "BREAK".to_string(),
+                vert_align: "TOP".to_string(),
+                link_list_id_ref: 0,
+                link_list_next_id_ref: 0,
+                text_width: 0,
+                text_height: 0,
+                has_text_ref: 0,
+                has_num_ref: 0,
+                paragraphs: vec![],
+            },
+        };
+
+        let top = convert_hx_caption(&make_caption("TOP"), 0, &mut DecodeCtx::new(0)).unwrap();
+        assert_eq!(top.side, CaptionSide::Top);
+
+        let bottom =
+            convert_hx_caption(&make_caption("BOTTOM"), 0, &mut DecodeCtx::new(0)).unwrap();
+        assert_eq!(bottom.side, CaptionSide::Bottom);
+    }
+
+    // ── Equation decoding ────────────────────────────────────────
+
+    #[test]
+    fn parse_equation_from_schema() {
+        use crate::schema::section::{HxEquation, HxScript, HxTableSz};
+        use hwpforge_foundation::CharShapeIndex;
+        let hx = HxEquation {
+            sz: Some(HxTableSz {
+                width: 10000,
+                width_rel_to: "ABSOLUTE".to_string(),
+                height: 5000,
+                height_rel_to: "ABSOLUTE".to_string(),
+                protect: 0,
+            }),
+            base_line: 80,
+            text_color: "#000000".to_string(),
+            font: "HCR Batang".to_string(),
+            script: Some(HxScript { text: "{x} over {y}".to_string() }),
+            ..Default::default()
+        };
+        let run = decode_equation(&hx, CharShapeIndex::new(0)).unwrap();
+        match &run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Equation {
+                    script, width, height, base_line, font, ..
+                } => {
+                    assert_eq!(script, "{x} over {y}");
+                    assert_eq!(width.as_i32(), 10000);
+                    assert_eq!(height.as_i32(), 5000);
+                    assert_eq!(*base_line, 80);
+                    assert_eq!(font, "HCR Batang");
+                }
+                other => panic!("expected Equation, got {other:?}"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    // 이것을 실패시키는 것: `decode_equation` 에서 `clean_font_name` 을 빼는 것 — 수식
+    // 글꼴이 인코드 때와 다르게 읽혀 편집 전 무변경 왕복 검사가 거부한다.
+    #[test]
+    fn decode_equation_reads_the_font_name_cleaned() {
+        use crate::schema::section::HxEquation;
+        use hwpforge_foundation::CharShapeIndex;
+        let hx = HxEquation { font: " HancomEQN\n".to_string(), ..Default::default() };
+        let run = decode_equation(&hx, CharShapeIndex::new(0)).unwrap();
+        match &run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Equation { font, .. } => assert_eq!(font, "HancomEQN"),
+                _ => panic!("expected Equation"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+
+    #[test]
+    fn decode_equation_no_sz_uses_zero() {
+        use crate::schema::section::HxEquation;
+        use hwpforge_foundation::CharShapeIndex;
+        let hx = HxEquation {
+            sz: None,
+            base_line: 0,
+            text_color: "#000000".to_string(),
+            font: "".to_string(),
+            script: None,
+            ..Default::default()
+        };
+        let run = decode_equation(&hx, CharShapeIndex::new(0)).unwrap();
+        match &run.content {
+            RunContent::Control(ctrl) => match ctrl.as_ref() {
+                hwpforge_core::Control::Equation { width, height, script, .. } => {
+                    assert_eq!(width.as_i32(), 0);
+                    assert_eq!(height.as_i32(), 0);
+                    assert_eq!(script, "");
+                }
+                _ => panic!("expected Equation"),
+            },
+            _ => panic!("expected Control"),
+        }
+    }
+}
+
+// ── ws-only `<hp:t>` 보존 테스트: 섹션 파싱·와이어 맵 경로 (스캐너 단위 테스트는 `wire_xml`) ──
+
+#[cfg(test)]
+mod ws_preserve_tests {
+    use super::*;
+    use crate::wire_xml::preserve_ws_only_text;
+
+    #[test]
+    fn ws_only_run_survives_section_parse() {
+        // 공백 전용 run 이 파싱 후에도 살아남아야 한다
+        // (종전: quick-xml de 가 무음 드롭 — 서식 run 사이 공백 소실).
+        let xml = r#"<sec><p paraPrIDRef="0"><run charPrIDRef="1"><t>가</t></run><run charPrIDRef="0"><t> </t></run><run charPrIDRef="2"><t>나</t></run></p></sec>"#;
+        let result = parse_section(xml, 0, &HashMap::new()).expect("parse");
+        let para = &result.paragraphs[0];
+        let texts: Vec<_> = para
+            .runs
+            .iter()
+            .filter_map(|r| r.content.plain_text().map(|c| c.into_owned()))
+            .collect();
+        assert_eq!(texts, vec!["가", " ", "나"], "whitespace-only run must survive");
+    }
+
+    fn run_texts(xml: &str) -> Vec<String> {
+        let result = parse_section(xml, 0, &HashMap::new()).expect("parse");
+        result.paragraphs[0]
+            .runs
+            .iter()
+            .filter_map(|r| r.content.plain_text().map(|c| c.into_owned()))
+            .collect()
+    }
+
+    // quick-xml 0.42 writes a lone CR in text as `&#13;`, so a run holding only a
+    // CR now reaches the decoder as a character reference.
+    // 이것을 실패시키는 것: 판정을 literal 공백만으로 되돌리는 것(`&#13;` run 이 사라짐).
+    #[test]
+    fn a_run_of_whitespace_character_references_survives() {
+        for (wire, want) in [
+            ("&#13;", "\r"),
+            ("&#10;", "\n"),
+            ("&#9;", "\t"),
+            ("&#32;", " "),
+            ("&#xD;", "\r"),
+            ("&#x0d;", "\r"),
+            ("&#x20;&#13; ", " \r "),
+        ] {
+            let xml = format!(
+                r#"<sec><p paraPrIDRef="0"><run charPrIDRef="0"><t>가</t></run><run charPrIDRef="0"><t>{wire}</t></run><run charPrIDRef="0"><t>나</t></run></p></sec>"#
+            );
+            assert_eq!(run_texts(&xml), vec!["가", want, "나"], "{wire}");
+        }
+    }
+
+    // 이것을 실패시키는 것: 와이어 맵이 sentinel 까지 세는 것 — `&#13;` run 이 1 이 아니라
+    // 2 로 잡혀 줄 조판 캐시 좌표가 한 칸 밀린다(캐시 fail-closed 로 소실).
+    #[test]
+    fn the_wire_map_does_not_count_the_ws_sentinel() {
+        for wire in [" ", "&#13;"] {
+            let xml = preserve_ws_only_text(&format!(
+                r#"<hp:p paraPrIDRef="0"><hp:run charPrIDRef="0"><hp:t>가</hp:t></hp:run><hp:run charPrIDRef="0"><hp:t>{wire}</hp:t></hp:run></hp:p>"#
+            ))
+            .into_owned();
+            let hx: HxParagraph = crate::decoder::xml_from_str(&xml).expect("parse");
+            let map = build_paragraph_wire_map(&hx).expect("map");
+            assert_eq!((map.wire_end(), map.core_end()), (2, 2), "{wire}");
+        }
+    }
+
+    // Inside a run-local field the body text is a zero-Core span `(n,0)`, which
+    // the length check cannot see; a miscounted `n` would shift every later
+    // textpos silently. A one-unit `&#13;` body must map like a one-unit `x`.
+    // 이것을 실패시키는 것: 와이어 맵에서 `strip_ws_sentinel` 을 빼는 것 — `&#13;` 가 2 로
+    // 세어져 뒤 줄의 Core 좌표가 `x` 판과 달라진다.
+    #[test]
+    fn a_field_body_of_whitespace_references_maps_like_one_character() {
+        let core_textpos = |body: &str| {
+            let xml = format!(
+                r#"<sec><p paraPrIDRef="0"><run charPrIDRef="0"><t>가</t><ctrl><fieldBegin id="1" type="HYPERLINK" name="" editable="0" dirty="0"><parameters cnt="1" name=""><stringParam name="Command">https://example.com;1;0;0;</stringParam></parameters></fieldBegin></ctrl><t>{body}</t><ctrl><fieldEnd beginIDRef="1"/></ctrl><t>나다</t></run><linesegarray><lineseg textpos="0" vertpos="0" vertsize="1000"/><lineseg textpos="19" vertpos="1600" vertsize="1000"/></linesegarray></p></sec>"#
+            );
+            let result = parse_section(&xml, 0, &HashMap::new()).expect("parse");
+            assert!(result.warnings.is_empty(), "{body}: {:?}", result.warnings);
+            let cache = result.paragraphs[0].layout_cache.as_ref().expect("cache kept");
+            cache.lines[1].textpos
+        };
+        assert_eq!(core_textpos("&#13;"), core_textpos("x"));
+    }
+}

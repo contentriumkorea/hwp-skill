@@ -33,11 +33,19 @@ Describe 'Bundled offline HWP input conversion' {
         $output=Join-Path $case 'converted.hwpx'
         $before=(Get-FileHash -LiteralPath $source).Hash
     }
-    It 'blocks a real conversion whose field display text changes without an engine warning' {
+    It 'preserves a filled field with the native worker or blocks an unaudited fallback' {
         $r=Invoke-HwpToHwpx -LiteralPath $source -OutputPath $output
-        $r.Status | Should Be BLOCKED
-        ($r.Errors -join ' ') | Should Match 'paragraph.*text|문단.*텍스트'
-        Test-Path -LiteralPath $output | Should Be $false
+        $native=Join-Path $PSScriptRoot '../skills/hwp-skill/vendor/native-hwp-convert/windows-x64/contentrium-hwp-convert.exe'
+        if([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and [Environment]::Is64BitOperatingSystem -and (Test-Path -LiteralPath $native)){
+            $r.Status | Should Be PASS_WITH_WARNINGS
+            Test-Path -LiteralPath $output | Should Be $true
+            Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpClickHereAudit.psm1') -Force
+            $inspection=Get-HwpPortableInspection -LiteralPath $source
+            Assert-HwpClickConversionForAudit -SourcePath $source -Source $inspection.Data -CandidatePath $output | Should Be 1
+        }else{
+            $r.Status | Should Be BLOCKED
+            Test-Path -LiteralPath $output | Should Be $false
+        }
         (Get-FileHash -LiteralPath $source).Hash | Should Be $before
         @(Get-ChildItem -LiteralPath $case -Force | Where-Object Name -Like '.hwp-convert-*').Count | Should Be 0
     }
@@ -128,6 +136,15 @@ Describe 'Independent HWP input style verification' {
         $a=Get-HwpInspection -LiteralPath $script:styleCandidate
         # Isolate style comparison from the independently tested field-display defect.
         $s.Paragraphs[4].text=$a.Paragraphs[4].text
+        # The Python research projection does not preserve inherited cell margins;
+        # normalize only these settings so the independent checks below are isolated.
+        for($i=0;$i -lt $s.Tables.Count;$i++){
+            foreach($cell in $s.Tables[$i].cells){
+                $other=@($a.Tables[$i].cells | Where-Object {$_.rowAddress -eq $cell.rowAddress -and $_.columnAddress -eq $cell.columnAddress})[0]
+                foreach($flag in @('hasMargin','protect','header','editable','dirty')){$other.$flag=$cell.$flag}
+                foreach($side in @('left','right','top','bottom')){$other.margins.$side=if($cell.hasMargin){$cell.margins.$side}else{$s.Tables[$i].innerMargins.$side}}
+            }
+        }
     }
     It 'rejects a changed font size in a used run' {
         $a.Resources.charShapes[0].fontSizeRaw=999
@@ -159,6 +176,10 @@ Describe 'Independent HWP input style verification' {
     It 'accepts the unchanged independently comparable style projection' {
         Assert-HwpInputConversionContent $s $a | Should Be $true
     }
+    It 'rejects a changed table cell margin inheritance flag' {
+        $a.Tables[0].cells[0].hasMargin = -not $s.Tables[0].cells[0].hasMargin
+        {Assert-HwpInputConversionContent $s $a} | Should Throw 'hasMargin'
+    }
     It 'compares paragraph Unicode code units rather than culture-equivalent text' {
         $s.Paragraphs[0].text='A'+[char]0xAD+'B';$a.Paragraphs[0].text='AB'
         {Assert-HwpInputConversionContent $s $a} | Should Throw 'text'
@@ -186,6 +207,26 @@ Describe 'Independent HWP input style verification' {
     }
     It 'rejects changed borders referenced by table cells' {
         $a.Resources.borderFills[2].borders.Left.color='#FF0000'
+        {Assert-HwpInputConversionContent $s $a} | Should Throw 'border'
+    }
+    It 'accepts HWP dashed border code 3 only when the target preserves DASH' {
+        $s.Resources.borderFills[2].borders.Left.typeCode=3
+        $s.Resources.borderFills[2].borders.Left.type='DASH'
+        $a.Resources.borderFills[2].borders.Left.type='DASH'
+        Assert-HwpInputConversionContent $s $a | Should Be $true
+        $a.Resources.borderFills[2].borders.Left.type='DOT'
+        {Assert-HwpInputConversionContent $s $a} | Should Throw 'border'
+    }
+    It 'compares all Hancom-saved border line names and rejects changed types' {
+        $names=@('NONE','SOLID','DOT','DASH','DASH_DOT','DASH_DOT_DOT','LONG_DASH','CIRCLE','DOUBLE_SLIM','SLIM_THICK','THICK_SLIM','SLIM_THICK_SLIM','WAVE','DOUBLEWAVE','THICK3D','THICKREV3D','3D','REV3D')
+        for($code=0;$code -lt $names.Count;$code++){
+            $s.Resources.borderFills[2].borders.Left.typeCode=$code
+            $a.Resources.borderFills[2].borders.Left.type=$names[$code]
+            Assert-HwpInputConversionContent $s $a | Should Be $true
+            $a.Resources.borderFills[2].borders.Left.type=if($code -eq 1){'DOT'}else{'SOLID'}
+            {Assert-HwpInputConversionContent $s $a} | Should Throw 'border'
+        }
+        $s.Resources.borderFills[2].borders.Left.typeCode=18
         {Assert-HwpInputConversionContent $s $a} | Should Throw 'border'
     }
     It 'does not promote a converted table outside the page writing area' {

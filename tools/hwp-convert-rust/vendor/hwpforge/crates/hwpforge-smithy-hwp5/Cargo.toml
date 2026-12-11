@@ -1,0 +1,27 @@
+[package]
+name = "hwpforge-smithy-hwp5"
+version.workspace = true
+authors.workspace = true
+categories.workspace = true
+documentation.workspace = true
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+publish = false
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "HWP5 binary format decoder for HwpForge (HWP5 → Core; workspace-internal, not published)"
+
+[dependencies]
+byteorder = { workspace = true }
+cfb = { workspace = true }
+flate2 = { workspace = true }
+hwpforge-core = { path = "../hwpforge-core", version = "0" }
+hwpforge-foundation = { path = "../hwpforge-foundation", version = "0" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

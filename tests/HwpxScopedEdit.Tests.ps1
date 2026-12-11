@@ -88,6 +88,20 @@ function Get-ScopedTestCell {
     $Xml.SelectSingleNode(('//*[local-name()="tbl"]/*[local-name()="tr"]/*[local-name()="tc"][*[local-name()="cellAddr"][@rowAddr="{0}" and @colAddr="{1}"]]' -f $Row,$Column))
 }
 
+function Add-ScopedTestColumnTransition {
+    param([string]$Path,[bool]$BeforeTable,[int]$Gap)
+    $xml=Read-ScopedTestXml $Path
+    $table=$xml.SelectSingleNode('//*[local-name()="tbl"]');$anchor=$table.SelectSingleNode('ancestor::*[local-name()="p"][1]')
+    $hp='http://www.hancom.co.kr/hwpml/2011/paragraph'
+    $p=$xml.CreateElement('hp','p',$hp);$p.SetAttribute('id','999');$p.SetAttribute('paraPrIDRef','0')
+    $run=$xml.CreateElement('hp','run',$hp);$run.SetAttribute('charPrIDRef','0')
+    $ctrl=$xml.CreateElement('hp','ctrl',$hp);$column=$xml.CreateElement('hp','colPr',$hp)
+    foreach($pair in @(@('id',''),@('type','NEWSPAPER'),@('layout','LEFT'),@('colCount','2'),@('sameSz','1'),@('sameGap',[string]$Gap))){$column.SetAttribute($pair[0],$pair[1])}
+    $null=$ctrl.AppendChild($column);$null=$run.AppendChild($ctrl);$null=$p.AppendChild($run)
+    if($BeforeTable){$null=$anchor.ParentNode.InsertBefore($p,$anchor)}else{$null=$anchor.ParentNode.InsertAfter($p,$anchor)}
+    Set-ScopedTestPart $Path 'Contents/section0.xml' ([Text.Encoding]::UTF8.GetBytes($xml.OuterXml))
+}
+
 function Set-ScopedTestMergedFixture {
     param([string]$Path)
     $xml = Read-ScopedTestXml $Path
@@ -125,6 +139,20 @@ Describe 'Bounded HWPX scoped editing' {
         $source = Join-Path $caseDir 'source.hwpx'
         $output = Join-Path $caseDir 'copy.hwpx'
         New-ScopedTestFixture $source
+    }
+
+    It 'uses the column transition active before a table rather than a later one' {
+        Add-ScopedTestTable $source
+        Add-ScopedTestColumnTransition $source $false 40000
+        $result=Invoke-HwpxScopedEdit -LiteralPath $source -OutputPath $output -Plan (New-ScopedTestPlan @(@{type='set-page';sectionIndex=0;orientation='PORTRAIT'}))
+        $result.Status | Should Be 'PASS_WITH_WARNINGS'
+        Test-Path -LiteralPath $output | Should Be $true
+    }
+
+    It 'blocks a table that exceeds the active narrow column after a transition' {
+        Add-ScopedTestTable $source
+        Add-ScopedTestColumnTransition $source $true 40000
+        Assert-ScopedTestBlocked $source $output (New-ScopedTestPlan @(@{type='set-page';sectionIndex=0;orientation='PORTRAIT'}))
     }
 
     It 'exports the scoped edit entry point' {

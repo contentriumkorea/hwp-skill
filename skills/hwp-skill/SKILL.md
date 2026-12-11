@@ -44,8 +44,9 @@ HWP/HWT가 입력되면 [내장 입력 변환](references/hwp-input-conversion.m
   누락·미지원 경고가 있는 PDF는 완성 납품하지 않는다. 별도 PDF 스킬을 요구하지 않는다.
 - Windows PowerShell 5.1 및 Windows·macOS·Linux의 PowerShell 7.2 이상에서
   HWP 5.x 읽기와 HWPX 직접 처리를 제공한다. 한컴 네이티브 예외는 Windows 전용이다.
-- 내장 HWP→HWPX 변환에는 지원 플랫폼의 64비트 CPython 3.9 이상이 추가로 필요하다.
-  엔진 wheel은 스킬에 포함되어 pip 설치·네트워크·한컴·보안 모듈 없이 실행한다.
+- 내장 HWP→HWPX 변환은 Windows x64에서 동봉 Rust 실행 파일을 사용한다. macOS·Linux는
+  64비트 CPython 3.9 이상과 동봉된 wheel을 사용한다. pip 설치·네트워크·한컴·보안 모듈은
+  필요하지 않다. Mac 네이티브 Rust 실행 파일은 현재 기본 포함되지 않는다.
 - Agent Skills 표준을 지원하는 AI 도구에서 사용할 수 있다. 제품별 선택 메타데이터에
   의존하지 않고 `name`과 `description`의 공통 규격으로 자동 발견한다.
 - 설치된 한컴오피스 2024의 API나 변환 가능성을 질문받으면
@@ -111,8 +112,8 @@ HWP/HWT가 입력되면 [내장 입력 변환](references/hwp-input-conversion.m
   설치된 한컴의 `HwpConverter.exe`는 정적 분석에서 대화상자 초기화와 한글 COM 생성을
   요청하는 경로가 확인됐으므로 무창 변환기로 실행하지 않는다. `HwpApi.exe`도 문서 변환
   CLI로 검증되지 않았다. 파일 이름이나 API 목록만으로 변환기를 판정하지 않는다.
-  현재는 그림별 자산 참조 대응을 검증하지 못하므로 이미지 포함 HWP의 변환 승격도
-  차단한다. 이미지 포함 HWPX 작성·교체에는 이 제한이 없다.
+  HWP 그림은 지원되는 구조에 한해 원본 위치·크기·자르기·자산 해시를 독립 대조한 뒤
+  변환한다. 미지원 그림·수식 등 검증되지 않은 내용이 있으면 변환을 차단한다.
 - HWPX 직접 작업에는 한컴오피스나 한컴 파일 경로 보안 모듈이 필요하지 않다. 따라서
   이미지도 HWPX BinData에 직접 넣으며, 한컴 이미지 삽입 경고를 발생시키지 않는다.
 - HWP/HWT 원본은 직접 편집하지 않고 내장 변환을 통과한 HWPX 작업본만 부분 수정한다.

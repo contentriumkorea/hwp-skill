@@ -11,6 +11,7 @@ $staticTests = @($allTests | Where-Object Name -NotLike '*.Integration.Tests.ps1
 $portableNames = @(
     'CliPerformance.Tests.ps1',
     'PortableCompoundFile.Tests.ps1', 'TableStructure.Tests.ps1', 'HwpInputConversion.Tests.ps1', 'HwpInputConversionSafety.Tests.ps1', 'HwpInputFixture.Tests.ps1',
+    'HwpFormulaAudit.Tests.ps1', 'HwpImageAudit.Tests.ps1', 'HwpClickHereAudit.Tests.ps1', 'HwpHyperlinkAudit.Tests.ps1', 'HwpMultiHyperlink.Tests.ps1', 'HwpPageNumberAudit.Tests.ps1', 'HwpColumnAudit.Tests.ps1', 'HwpHyphenAudit.Tests.ps1', 'HwpNativeWorkerStaging.Tests.ps1', 'HwpInputParaUnits.Tests.ps1',
     'Inspect.Tests.ps1', 'AuthoringPlan.Tests.ps1', 'AuthoringPlanSafety.Tests.ps1',
     'HwpxGenerate.Tests.ps1', 'HwpxPortraitSpacingRegression.Tests.ps1',
     'HwpxEditableSpacing.Tests.ps1', 'HwpxAddressing.Tests.ps1',

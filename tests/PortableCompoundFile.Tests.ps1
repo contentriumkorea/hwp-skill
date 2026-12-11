@@ -223,6 +223,23 @@ Describe 'Portable CFB streams and lifetime' {
         [IO.File]::WriteAllBytes($path, $f.Bytes)
         [Contentrium.HwpSkill.CompoundFileReader]::ReadStream($path, '', 'Big', 4113).Length | Should Be 4113
     }
+    It 'accepts a free-sector terminator after the declared final DIFAT sector' {
+        $f = New-CfbFixture -ExtendedDifat
+        Set-CfbU32 $f.Bytes ($f.Difat+$f.Sector-4) 4294967295
+        $path = Join-Path $TestDrive 'difat-free-end.cfb'
+        [IO.File]::WriteAllBytes($path, $f.Bytes)
+        $before=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        [Contentrium.HwpSkill.CompoundFileReader]::ReadStream($path, '', 'Big', 4113).Length | Should Be 4113
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash | Should Be $before
+    }
+    It 'rejects a free-sector terminator before the declared final DIFAT sector' {
+        $f = New-CfbFixture -ExtendedDifat
+        Set-CfbU32 $f.Bytes ($f.Difat+$f.Sector-4) 4294967295
+        Set-CfbU32 $f.Bytes 72 2
+        $path = Join-Path $TestDrive 'difat-free-early.cfb'
+        [IO.File]::WriteAllBytes($path, $f.Bytes)
+        (Get-CfbFailure { $s=[Contentrium.HwpSkill.CompoundFileReader]::Open($path); $s.Dispose() }).GetType().FullName | Should Be 'System.IO.InvalidDataException'
+    }
     It 'accepts legacy uninitialized upper stream size words in v3' {
         $f = New-CfbFixture
         Set-CfbU32 $f.Bytes ($f.Dir + 384 + 124) 3735928559

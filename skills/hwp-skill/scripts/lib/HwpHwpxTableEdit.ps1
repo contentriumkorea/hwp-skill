@@ -25,7 +25,7 @@ function Get-ScopedAvailableStyleIds {
 }
 
 function Get-ScopedInlineText {
-    param([Xml.XmlElement]$Run)
+    param([Xml.XmlElement]$Run,[switch]$AllowSpecialSpaces)
     $ns = New-ScopedNamespaces $Run.OwnerDocument
     $nodes = @($Run.ChildNodes | Where-Object {$_.NodeType -notin @('Whitespace','SignificantWhitespace')})
     if ($nodes.Count -ne 1 -or $nodes[0].LocalName -cne 't' -or $nodes[0].NamespaceURI -cne $script:ScopedHp) { throw 'Cell run must contain one text element, without controls.' }
@@ -35,6 +35,8 @@ function Get-ScopedInlineText {
         elseif ($child.NodeType -eq 'Element' -and $child.NamespaceURI -ceq $script:ScopedHp -and -not $child.HasChildNodes) {
             if ($child.LocalName -ceq 'lineBreak') { $null = $text.Append("`n") }
             elseif ($child.LocalName -ceq 'tab') { $null = $text.Append("`t") }
+            elseif ($AllowSpecialSpaces -and $child.LocalName -cin @('nbSpace','fwSpace') -and $child.Attributes.Count -eq 0) { $null = $text.Append(' ') }
+            elseif ($AllowSpecialSpaces -and $child.LocalName -ceq 'hypen' -and $child.Attributes.Count -eq 0) { $null = $text.Append('-') }
             else { throw 'Unknown inline cell content.' }
         } else { throw 'Unknown inline cell content.' }
     }
@@ -381,7 +383,18 @@ function Assert-ScopedTableBounds {
     if($null -ne $parentCell){$width=Get-ScopedCellInnerWidth $parentCell}
     else {
         $columns=$xml.SelectNodes('//hp:colPr',$ns)
-        if($columns.Count -gt 1){throw 'Table bounds cannot resolve multiple column transitions.'}
+        if($columns.Count -gt 1){
+            # Only transitions directly attached to section paragraphs have a
+            # verified document-order relationship to a body table. Nested or
+            # multiple transitions in one paragraph remain ambiguous.
+            $direct=@($xml.SelectNodes('/hs:sec/hp:p/hp:run/hp:ctrl/hp:colPr',$ns))
+            if($direct.Count -ne $columns.Count){throw 'Table bounds cannot resolve nested column transitions.'}
+            $owners=[Collections.Generic.HashSet[Xml.XmlNode]]::new()
+            foreach($column in $direct){$owner=$column.SelectSingleNode('ancestor::hp:p[1]',$ns);if($null -eq $owner -or -not $owners.Add($owner)){throw 'Table bounds cannot resolve multiple transitions in one paragraph.'}}
+            $active=$Table.SelectSingleNode('preceding::hp:colPr[1]',$ns)
+            if($null -eq $active){throw 'Table has no preceding column definition.'}
+            $columns=@($active)
+        }
         if($columns.Count -eq 1){
             $col=$columns[0];$count=Get-ScopedXmlInteger $col 'colCount' 1 16
             if($count -gt 1 -or $col.GetAttribute('sameSz') -cin @('0','false')){

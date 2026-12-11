@@ -1,12 +1,162 @@
 name: Skill tests
 on:
   push:
-    branches: [main, feat/reliability-portability-upgrade]
+    branches: [main, feat/reliability-portability-upgrade, feat/rust-hwp-converter-verify]
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  windows-native-integration:
+    name: Windows Rust skill integration
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build a native Windows worker
+        run: |
+          New-Item -ItemType Directory -Force ./tmp | Out-Null
+          $env:TEMP = (Join-Path $PWD 'tmp')
+          $env:TMP = $env:TEMP
+          $env:TMPDIR = $env:TEMP
+          ./tools/hwp-convert-rust/build-native.ps1 -OutputDirectory ./tmp/windows-native-ci
+          $source = 'tmp/windows-native-ci/contentrium-hwp-convert.exe'
+          $dest = 'skills/hwp-skill/vendor/native-hwp-convert/windows-x64/contentrium-hwp-convert.exe'
+          Copy-Item -LiteralPath $source -Destination $dest -Force
+          $manifestPath = 'skills/hwp-skill/vendor/native-hwp-convert/manifest.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $entry = @($manifest.artifacts | Where-Object platform -CEQ 'windows-x64')
+          if ($entry.Count -ne 1) { throw 'Unexpected Windows worker manifest' }
+          $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          $entry[0].sha256 = $hash
+          $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+          "$hash  contentrium-hwp-convert.exe" | Set-Content -LiteralPath 'tmp/windows-native-ci/SHA256.txt' -Encoding ASCII
+      - name: Run skill-to-native conversion tests without Hancom
+        run: |
+          $env:TEMP = (Join-Path $PWD 'tmp')
+          $env:TMP = $env:TEMP
+          $env:TMPDIR = $env:TEMP
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 4.10.1 -Force -Scope CurrentUser -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 4.10.1 -Force
+          $result = Invoke-Pester ./tests/HwpRustWorker.Tests.ps1 -PassThru
+          if ($result.FailedCount -ne 0 -or $result.PassedCount -lt 10) { throw 'Native Windows integration tests failed or did not run' }
+          $hyphen = Invoke-Pester ./tests/HwpHyphenAudit.Tests.ps1 -PassThru
+          if ($hyphen.FailedCount -ne 0 -or $hyphen.PassedCount -ne 2) { throw 'Native Windows hyphen audit tests failed or did not run' }
+      - name: Save tested native worker for packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwp-rust-worker-windows-x64
+          path: |
+            tmp/windows-native-ci/contentrium-hwp-convert.exe
+            tmp/windows-native-ci/SHA256.txt
+          if-no-files-found: error
+          retention-days: 7
+  macos-native-integration:
+    name: macOS Rust skill integration (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test native build paths without a real compiler
+        run: |
+          New-Item -ItemType Directory -Force ./tmp | Out-Null
+          sh tests/native-rust-build-shell-test.sh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build a native test worker and register its checksum
+        run: |
+          New-Item -ItemType Directory -Force ./tmp | Out-Null
+          $env:TEMP = (Join-Path $PWD 'tmp')
+          $env:TMP = $env:TEMP
+          $env:TMPDIR = $env:TEMP
+          $env:CARGO_HOME = (Join-Path $PWD 'tmp/cargo-hwp-engine')
+          $env:CARGO_TARGET_DIR = (Join-Path $PWD 'tmp/cargo-hwp-build')
+          sh tools/hwp-convert-rust/build-native.sh ./tmp/mac-native-ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $arch = [string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          $platform = if ($arch -ceq 'Arm64') { 'macos-arm64' } elseif ($arch -ceq 'X64') { 'macos-x64' } else { throw 'Unsupported macOS architecture' }
+          $vendor = 'skills/hwp-skill/vendor/native-hwp-convert'
+          $dir = Join-Path $vendor $platform
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $binary = Join-Path $dir 'contentrium-hwp-convert'
+          Copy-Item -LiteralPath 'tmp/mac-native-ci/contentrium-hwp-convert' -Destination $binary
+          # ZIP files created on Windows may discard the executable mode.
+          chmod a-x $binary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifestPath = Join-Path $vendor 'manifest.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if (@($manifest.artifacts | Where-Object platform -CEQ $platform).Count -ne 0) { throw 'Unexpected existing macOS manifest entry' }
+          $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest.artifacts = @($manifest.artifacts) + @([pscustomobject]@{platform=$platform;file="$platform/contentrium-hwp-convert";sha256=$hash})
+          $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+          "$hash  contentrium-hwp-convert" | Set-Content -LiteralPath 'tmp/mac-native-ci/SHA256.txt' -Encoding ASCII
+      - name: Test the native Rust worker on this Mac architecture
+        run: |
+          $env:TEMP = (Join-Path $PWD 'tmp')
+          $env:TMP = $env:TEMP
+          $env:TMPDIR = $env:TEMP
+          $env:CARGO_HOME = (Join-Path $PWD 'tmp/cargo-hwp-engine')
+          $env:CARGO_TARGET_DIR = (Join-Path $PWD 'tmp/cargo-hwp-build')
+          cargo test --locked --manifest-path tools/hwp-convert-rust/Cargo.toml --test worker_portable --test picture_wire --test formula_header --bin contentrium-hwp-convert
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run skill-to-native conversion tests without Hancom
+        run: |
+          $env:TEMP = (Join-Path $PWD 'tmp')
+          $env:TMP = $env:TEMP
+          $env:TMPDIR = $env:TEMP
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 4.10.1 -Force -Scope CurrentUser -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 4.10.1 -Force
+          $staging = Invoke-Pester ./tests/HwpNativeWorkerStaging.Tests.ps1 -PassThru
+          if ($staging.FailedCount -ne 0 -or $staging.PassedCount -ne 4) { throw 'Native macOS staging tests failed or did not run' }
+          $result = Invoke-Pester ./tests/HwpRustWorker.Tests.ps1 -PassThru
+          if ($result.FailedCount -ne 0 -or $result.PassedCount -lt 10) { throw 'Native macOS integration tests failed or did not run' }
+          $links = Invoke-Pester ./tests/HwpMultiHyperlink.Tests.ps1 -PassThru
+          if ($links.FailedCount -ne 0 -or $links.PassedCount -ne 3) { throw 'Native macOS multiple hyperlink tests failed or did not run' }
+          $hyphen = Invoke-Pester ./tests/HwpHyphenAudit.Tests.ps1 -PassThru
+          if ($hyphen.FailedCount -ne 0 -or $hyphen.PassedCount -ne 2) { throw 'Native macOS hyphen audit tests failed or did not run' }
+          exit 0
+      - name: Save tested native worker for packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwp-rust-worker-${{ matrix.os }}
+          path: |
+            tmp/mac-native-ci/contentrium-hwp-convert
+            tmp/mac-native-ci/SHA256.txt
+          if-no-files-found: error
+          retention-days: 7
+  rust-worker:
+    name: Rust converter (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run native worker tests without Hancom
+        run: |
+          New-Item -ItemType Directory -Force ./tmp | Out-Null
+          $env:CARGO_HOME = (Join-Path $PWD 'tmp/cargo-hwp-engine')
+          $env:CARGO_TARGET_DIR = (Join-Path $PWD 'tmp/cargo-hwp-build')
+          $env:TEMP = (Join-Path $PWD 'tmp')
+          $env:TMP = $env:TEMP
+          $env:TMPDIR = $env:TEMP
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path tools/hwp-convert-rust/Cargo.toml --test worker_portable --test picture_wire --test formula_header --bin contentrium-hwp-convert
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   test:
     strategy:
       fail-fast: false

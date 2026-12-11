@@ -22,6 +22,8 @@ function Get-TrText($Paragraph) {
         foreach ($node in $t.ChildNodes) {
             if ($node.LocalName -ceq 'tab') { "`t" }
             elseif ($node.LocalName -ceq 'lineBreak') { "`n" }
+            elseif ($node.LocalName -cin @('nbSpace','fwSpace')) { ' ' }
+            elseif ($node.LocalName -ceq 'hypen') { '-' }
             else { $node.Value }
         }
     }
@@ -41,6 +43,22 @@ function Assert-TrAtomicFailure($Fixture,$Operation,[string]$Message) {
 }
 
 Describe 'Private paragraph literal range replacement' {
+    It 'preserves special space nodes outside the selected text and rejects overlap atomically' {
+        $f=New-TrFixture '<hp:run charPrIDRef="1"><hp:t>A<hp:nbSpace/>B<hp:fwSpace/>C</hp:t></hp:run>'
+        $p=Invoke-TrReplacement $f (New-TrOperation 'A B C' 'B' 'changed')
+        (Get-TrText $p) | Should BeExactly 'A changed C'
+        $p.SelectNodes('.//*[local-name()="nbSpace"]').Count | Should Be 1
+        $p.SelectNodes('.//*[local-name()="fwSpace"]').Count | Should Be 1
+        Assert-TrAtomicFailure $f (New-TrOperation 'A B C' 'A B' 'X') '*special space*'
+        Assert-TrAtomicFailure $f (New-TrOperation 'A B C' ' ' 'X') '*special space*'
+    }
+    It 'preserves special hyphen outside the edit and rejects replacing it as plain text' {
+        $f=New-TrFixture '<hp:run charPrIDRef="1"><hp:t>A<hp:hypen/>BC</hp:t></hp:run>'
+        $p=Invoke-TrReplacement $f (New-TrOperation 'A-BC' 'BC' 'D')
+        (Get-TrText $p) | Should BeExactly 'A-D'
+        $p.SelectNodes('.//*[local-name()="hypen"]').Count | Should Be 1
+        Assert-TrAtomicFailure $f (New-TrOperation 'A-BC' 'A-B' 'X') '*special space or hyphen*'
+    }
     It 'returns one detached paragraph preserving run styles, suffixes, flags and original bytes' {
         $f=New-TrFixture; $before=$f.Paragraph.OuterXml
         $p=Invoke-TrReplacement $f (New-TrOperation)

@@ -159,7 +159,11 @@ namespace Contentrium.HwpSkill
                 for (int j = 0; j < words - 1; j++) AddFatSector(U32(bytes, j * 4), fatSectors, fatCount);
                 next = U32(bytes, sectorSize - 4);
             }
-            if (next != End || fatSectors.Count != fatCount)
+            // Some Hancom CFB writers terminate a *complete* extended DIFAT
+            // chain with FREESECT rather than ENDOFCHAIN. Permit this only at
+            // the declared end; bounds, ownership, markers and exact FAT
+            // counts remain validated above and below.
+            if ((next != End && !(difatCount > 0 && next == Free)) || fatSectors.Count != fatCount)
                 throw Invalid("DIFAT chain length or FAT count mismatch.");
             fat = new uint[sectorCount];
             long slot = 0;

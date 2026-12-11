@@ -96,7 +96,7 @@ function New-ScopedTextRangeReplacement {
     foreach ($run in $runs) {
         Assert-ScopedCellAttributes $run @('charPrIDRef')
         if (-not $charIds.Contains((Get-ScopedStyleId $run.GetAttribute('charPrIDRef') 'run.charPrIDRef'))) { throw 'Character style resource is absent.' }
-        $text=Get-ScopedInlineText $run
+        $text=Get-ScopedInlineText $run -AllowSpecialSpaces
         if ($visible.Length+$text.Length -gt 1MB) { throw 'Paragraph exceeds 1 MiB characters.' }
         $null=[Xml.XmlConvert]::VerifyXmlChars($text)
         $t=Get-ScopedOneChild $run 'hp:t'; Assert-ScopedCellAttributes $t @()
@@ -127,6 +127,17 @@ function New-ScopedTextRangeReplacement {
         if (-not $all) { break }
     }
     if ($matches.Count -eq 0) { throw 'find has no literal match in the original paragraph.' }
+    # The inspector displays both special spaces as a regular space. Do not
+    # silently convert one to a plain space when the requested match crosses it.
+    foreach($record in $records){
+        foreach($token in $record.Tokens){
+            if($token.Node.NodeType -ne 'Element' -or $token.Node.LocalName -cnotin @('nbSpace','fwSpace','hypen')){continue}
+            $special=$record.Start+$token.Start
+            $low=0;$high=$matches.Count-1;$candidate=-1
+            while($low -le $high){$mid=$low+(($high-$low) -shr 1);if($matches[$mid] -le $special){$candidate=$mid;$low=$mid+1}else{$high=$mid-1}}
+            if($candidate -ge 0 -and $special -lt $matches[$candidate]+$find.Length){throw 'The replacement overlaps a special space or hyphen whose type must be preserved.'}
+        }
+    }
     [long]$outputLength=$original.Length+[long]$matches.Count*($replacement.Length-$find.Length)
     if ($outputLength -gt 1MB) { throw 'Replacement paragraph exceeds 1 MiB characters.' }
     [long]$replacementTotal=$replacementBefore+[long]$matches.Count*$replacement.Length

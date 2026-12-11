@@ -10,6 +10,11 @@
 - 고정 버전: 0.16.11, 소스 커밋 `65889e8d835d229b38e2922a7fc35081fdcee49c`.
 - PyPI의 정식 CPython abi3 wheel 5종을 원형 그대로 `vendor/hwpforge`에 포함한다.
   파일별 원본 SHA-256과 플랫폼은 같은 폴더의 `manifest.json`에 기록했다.
+- Rust 워커에도 같은 버전의 HwpForge 소스를 사용하며, Windows 경로 구분자로 인한
+  이미지 스트림 조회 오류, 언어별 글자 속성 및 빈 문단 서식, 표 안쪽 여백과 셀 여백
+  상속 처리를 수정하고 제한적인 계산식 필드 및 이미지 자르기·변환 행렬 처리 코드를 추가했다.
+  계산식과 이미지 개체는 별도 검증 전까지 정상 변환을 차단한다. 나머지 제3자 의존성의 라이선스 고지는
+  `licenses/native-rust`에 별도로 포함한다.
 - 원본 라이선스 MIT OR Apache-2.0 중 MIT를 선택해 재배포한다.
   [licenses/HwpForge-MIT.txt](licenses/HwpForge-MIT.txt)에 원문을 포함했다.
 - Contentrium이 작성한 실행 래퍼·독립 원본 대조·출력 승격 정책은 엔진과 구분한다.

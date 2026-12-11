@@ -26,12 +26,12 @@ function ConvertFrom-HwpSignedByte {
 }
 
 function New-HwpMeasurement {
-    param([Parameter(Mandatory)][long]$Raw)
+    param([Parameter(Mandatory)][long]$Raw, [ValidateSet(1,2)][int]$StorageScale=1)
 
     [pscustomobject][ordered]@{
         raw = $Raw
-        point = [Math]::Round($Raw / 100.0, 4)
-        millimeter = [Math]::Round($Raw / 283.4645669, 4)
+        point = [Math]::Round($Raw / (100.0*$StorageScale), 4)
+        millimeter = [Math]::Round($Raw / (283.4645669*$StorageScale), 4)
     }
 }
 
@@ -429,12 +429,12 @@ function ConvertFrom-HwpPortableParaShapePayload {
         pageBreakBefore = ($attributes1 -band 0x80000) -ne 0
         verticalAlignmentCode = [int](($attributes1 -shr 20) -band 0x3)
         margins = [pscustomobject][ordered]@{
-            left = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 4))
-            right = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 8))
-            before = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 16))
-            after = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 20))
+            left = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 4)) -StorageScale 2
+            right = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 8)) -StorageScale 2
+            before = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 16)) -StorageScale 2
+            after = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 20)) -StorageScale 2
         }
-        indent = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 12))
+        indent = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 12)) -StorageScale 2
         tabDefinitionId = [int][BitConverter]::ToUInt16($Bytes, 28)
         numberingOrBulletId = [int][BitConverter]::ToUInt16($Bytes, 30)
         borderFillId = [int][BitConverter]::ToUInt16($Bytes, 32)
@@ -452,6 +452,7 @@ function ConvertFrom-HwpPortableParaShapePayload {
             typeCode = $lineSpacingKindCode
             type = switch ($lineSpacingKindCode) { 0 { 'PERCENT' } 1 { 'FIXED' } 2 { 'BETWEEN_LINES' } 3 { 'MINIMUM' } default { "UNKNOWN_$lineSpacingKindCode" } }
             value = $lineSpacingRaw
+            measurement = if ($lineSpacingKindCode -in @(1,2,3)) { New-HwpMeasurement -Raw $lineSpacingRaw -StorageScale 2 } else { $null }
         }
     }
 }

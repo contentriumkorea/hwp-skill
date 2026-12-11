@@ -255,6 +255,7 @@ function ConvertTo-PreviewNode($Context, $Node, [int]$Depth = 0) {
         'nbSpace' { return '&#160;' }
         'fwSpace' { return '&#12288;' }
         'hyphen' { return '-' }
+        'hypen' { return '-' }
         { $_ -in @('secPr','colPr','linesegarray','bookmark','fieldEnd') } { return '' }
         'ctrl' {
             $parts = foreach ($child in $Node.ChildNodes) { ConvertTo-PreviewNode $Context $child ($Depth + 1) }

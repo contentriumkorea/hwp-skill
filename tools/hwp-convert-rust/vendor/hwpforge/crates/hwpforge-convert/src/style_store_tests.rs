@@ -1,0 +1,2569 @@
+use std::path::PathBuf;
+
+use crate::style_store_convert::{
+    bgr_colorref_to_color, hwp5_char_shape_to_hwpx, hwp5_para_shape_to_hwpx, hwp5_tab_def_to_hwpx,
+};
+use hwpforge_foundation::{
+    Alignment, BorderFillIndex, BreakType, CharShapeIndex, Color, EmbossType, EmphasisType,
+    EngraveType, GradientType, HeadingType, LineSpacingType, OutlineType, ParaShapeIndex,
+    ShadowType, StrikeoutShape, TabAlign, UnderlineType, VerticalPosition, WordBreakType,
+};
+use hwpforge_smithy_hwp5::schema::border_fill::{
+    Hwp5BorderLineKind, Hwp5FillImageEffect, Hwp5FillImageMode, Hwp5FillPatternKind,
+    Hwp5GradationType, Hwp5RawBorderFill, Hwp5RawBorderFillFill, Hwp5RawBorderLine,
+    Hwp5RawColorFill, Hwp5RawGradationFill, Hwp5RawImageFill,
+};
+use hwpforge_smithy_hwp5::schema::header::{
+    Hwp5RawBulletDef, Hwp5RawCharShape, Hwp5RawFaceName, Hwp5RawIdMappings, Hwp5RawNumberingDef,
+    Hwp5RawNumberingParaHead, Hwp5RawParaShape, Hwp5RawStyle, Hwp5RawTabDef, Hwp5TabDefSlot,
+    HwpVersion,
+};
+use hwpforge_smithy_hwp5::style_store::Hwp5StyleStore;
+use hwpforge_smithy_hwp5::{
+    DocInfoResult, Hwp5DocInfoBorderFillSlot, Hwp5DocInfoBulletSlot, Hwp5DocInfoNumberingSlot,
+    Hwp5Warning,
+};
+use hwpforge_smithy_hwpx::style_store::HwpxFill;
+
+#[test]
+fn divergent_language_geometry_is_preserved() {
+    let mut raw = default_char_shape();
+    raw.font_ratios = [100, 90, 80, 70, 60, 50, 40];
+    raw.font_spacings = [0, -1, 2, -3, 4, -5, 6];
+    raw.font_rel_sizes = [100, 99, 98, 97, 96, 95, 94];
+    raw.font_offsets = [0, 1, -2, 3, -4, 5, -6];
+    let shape = hwp5_char_shape_to_hwpx(&raw);
+    let values = shape
+        .script_values
+        .expect("language-specific values must be carried");
+    assert_eq!(values.ratios, [100, 90, 80, 70, 60, 50, 40]);
+    assert_eq!(values.spacings, [0, -1, 2, -3, 4, -5, 6]);
+    assert_eq!(values.relative_sizes, [100, 99, 98, 97, 96, 95, 94]);
+    assert_eq!(values.offsets, [0, 1, -2, 3, -4, 5, -6]);
+}
+
+fn border_fill_slot(id: u32, fill: Hwp5RawBorderFill) -> Hwp5DocInfoBorderFillSlot {
+    Hwp5DocInfoBorderFillSlot {
+        id,
+        fill: Some(fill),
+    }
+}
+
+fn parsed_tab_slot(raw_id: u32, tab_def: Hwp5RawTabDef) -> Hwp5TabDefSlot {
+    Hwp5TabDefSlot::parsed(raw_id, tab_def)
+}
+
+fn invalid_tab_slot(raw_id: u32) -> Hwp5TabDefSlot {
+    Hwp5TabDefSlot::invalid(raw_id)
+}
+
+fn numbering_slot(id: u32, numbering: Hwp5RawNumberingDef) -> Hwp5DocInfoNumberingSlot {
+    Hwp5DocInfoNumberingSlot {
+        id,
+        numbering: Some(numbering),
+    }
+}
+
+fn bullet_slot(id: u32, bullet: Hwp5RawBulletDef) -> Hwp5DocInfoBulletSlot {
+    Hwp5DocInfoBulletSlot {
+        id,
+        bullet: Some(bullet),
+    }
+}
+
+fn fixture_doc_info(name: &str) -> Hwp5StyleStore {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let direct = root.join(name);
+    let path = if direct.exists() {
+        direct
+    } else {
+        // basename fallback: walk the fixture tree
+        let basename = std::path::Path::new(name)
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new(name));
+        fn walk_find(dir: &std::path::Path, target: &std::ffi::OsStr) -> Option<PathBuf> {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Some(found) = walk_find(&p, target) {
+                            return Some(found);
+                        }
+                    } else if p.file_name() == Some(target) {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        }
+        walk_find(&root, basename).unwrap_or_else(|| root.join(name))
+    };
+    assert!(path.exists(), "fixture must exist at {:?}", path);
+    let bytes = std::fs::read(&path).expect("read hwp fixture");
+    hwpforge_smithy_hwp5::decode_hwp5_to_core(&bytes)
+        .expect("decode fixture")
+        .style_store
+}
+
+fn fixture_image_fill(name: &str) -> Hwp5RawImageFill {
+    let store = fixture_doc_info(name);
+    store
+        .border_fills()
+        .iter()
+        .find_map(|slot| match slot.fill.as_ref()?.fill {
+            Hwp5RawBorderFillFill::Image(ref fill) => Some(fill.clone()),
+            _ => None,
+        })
+        .expect("fixture must contain image border fill")
+}
+
+fn none_border_line() -> Hwp5RawBorderLine {
+    Hwp5RawBorderLine {
+        kind: Hwp5BorderLineKind::None,
+        width: 0,
+        color: 0x00000000,
+    }
+}
+
+fn utf16le_string_bytes(text: &str) -> Vec<u8> {
+    let u16s: Vec<u16> = text.encode_utf16().collect();
+    let mut data = Vec::with_capacity(2 + u16s.len() * 2);
+    data.extend_from_slice(&(u16s.len() as u16).to_le_bytes());
+    for ch in u16s {
+        data.extend_from_slice(&ch.to_le_bytes());
+    }
+    data
+}
+
+fn numbering_attr_for_format(num_format: &str) -> u32 {
+    match num_format {
+        "DIGIT" => 0x0C,
+        "CIRCLED_DIGIT" => 0x2C,
+        "ROMAN_CAPITAL" => 0x4C,
+        "ROMAN_SMALL" => 0x6C,
+        "LATIN_CAPITAL" => 0x8C,
+        "LATIN_SMALL" => 0xAC,
+        "CIRCLED_LATIN_SMALL" => 0xEC,
+        "HANGUL_SYLLABLE" => 0x10C,
+        "CIRCLED_HANGUL_SYLLABLE" => 0x12C,
+        "HANGUL_JAMO" => 0x14C,
+        "HANJA_DIGIT" => 0x16C,
+        _ => 0x0C,
+    }
+}
+
+fn make_numbering_para_head_bytes(num_format: &str, text: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&numbering_attr_for_format(num_format).to_le_bytes());
+    data.extend_from_slice(&0i16.to_le_bytes());
+    data.extend_from_slice(&50i16.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&utf16le_string_bytes(text));
+    data
+}
+
+fn make_numbering_def_bytes(version: HwpVersion, levels: &[(&str, &str)], start: u16) -> Vec<u8> {
+    let mut data = Vec::new();
+    for idx in 0..7 {
+        let (num_format, text) = levels.get(idx).copied().unwrap_or(("DIGIT", ""));
+        data.extend_from_slice(&make_numbering_para_head_bytes(num_format, text));
+    }
+    data.extend_from_slice(&start.to_le_bytes());
+    if version >= HwpVersion::new(5, 0, 2, 5) {
+        for _ in 0..7 {
+            data.extend_from_slice(&1u32.to_le_bytes());
+        }
+    }
+    if version >= HwpVersion::new(5, 1, 0, 0) {
+        for idx in 7..10 {
+            let (num_format, text) = levels.get(idx).copied().unwrap_or(("DIGIT", ""));
+            data.extend_from_slice(&make_numbering_para_head_bytes(num_format, text));
+        }
+        for _ in 7..10 {
+            data.extend_from_slice(&1u32.to_le_bytes());
+        }
+    }
+    data
+}
+
+/// Build a 25-byte `HWPTAG_BULLET` payload matching the real Hancom layout:
+/// 12-byte paragraph head + bullet glyph (2) + image flag (4) + fixed 5-byte
+/// image block + check glyph (2).
+fn make_bullet_def_bytes(use_image: bool) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&0u32.to_le_bytes()); // paragraph head properties
+    data.extend_from_slice(&0i16.to_le_bytes()); // width adjust
+    data.extend_from_slice(&0i16.to_le_bytes()); // text offset
+    data.extend_from_slice(&0u32.to_le_bytes()); // char shape id
+    data.extend_from_slice(&(0x25CFu16).to_le_bytes()); // bullet char: ●
+    data.extend_from_slice(&(if use_image { 1i32 } else { 0i32 }).to_le_bytes());
+    data.extend_from_slice(&[0u8; 5]); // image block: always 5 bytes
+    data.extend_from_slice(&(0x2611u16).to_le_bytes()); // check bullet char: ☑
+    data
+}
+
+fn default_char_shape() -> Hwp5RawCharShape {
+    Hwp5RawCharShape {
+        font_ids: [0; 7],
+        font_ratios: [100; 7],
+        font_spacings: [0; 7],
+        font_rel_sizes: [100; 7],
+        font_offsets: [0; 7],
+        height: 1000,
+        property: 0,
+        shadow_gap_x: 0,
+        shadow_gap_y: 0,
+        text_color: 0x000000,
+        underline_color: 0x000000,
+        shade_color: 0xFFFF_FFFF,
+        shadow_color: 0x000000,
+        border_fill_id: None,
+        strike_color: None,
+    }
+}
+
+fn default_para_shape() -> Hwp5RawParaShape {
+    Hwp5RawParaShape {
+        property1: 0,
+        left_margin: 0,
+        right_margin: 0,
+        indent: 0,
+        space_before: 0,
+        space_after: 0,
+        line_spacing: 160,
+        tab_def_id: 0,
+        numbering_bullet_id: 0,
+        border_fill_id: 0,
+        border_offset_left: 0,
+        border_offset_right: 0,
+        border_offset_top: 0,
+        border_offset_bottom: 0,
+        property2: None,
+        property3: None,
+        line_spacing2: None,
+    }
+}
+
+fn empty_doc_info() -> DocInfoResult {
+    DocInfoResult {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+        warnings: vec![],
+    }
+}
+
+#[test]
+fn from_doc_info_empty() {
+    let doc_info = empty_doc_info();
+    let store = Hwp5StyleStore::from_doc_info(&doc_info);
+    assert!(store.fonts.is_empty());
+    assert!(store.char_shapes.is_empty());
+    assert!(store.para_shapes.is_empty());
+    assert!(store.styles.is_empty());
+}
+
+#[test]
+fn from_doc_info_with_data() {
+    let doc_info = DocInfoResult {
+        id_mappings: None,
+        fonts: vec![
+            Hwp5RawFaceName {
+                property: 0,
+                face_name: "바탕".into(),
+                alternate_font_type: None,
+                alternate_font_name: None,
+                panose1: None,
+                default_font_name: None,
+            },
+            Hwp5RawFaceName {
+                property: 0,
+                face_name: "돋움".into(),
+                alternate_font_type: None,
+                alternate_font_name: None,
+                panose1: None,
+                default_font_name: None,
+            },
+        ],
+        char_shapes: vec![default_char_shape()],
+        para_shapes: vec![default_para_shape()],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![border_fill_slot(
+            1,
+            Hwp5RawBorderFill {
+                property: 0,
+                three_d: false,
+                shadow: false,
+                slash_diagonal_shape: 0,
+                back_slash_diagonal_shape: 0,
+                center_line: false,
+                left: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                right: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                top: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                bottom: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                diagonal: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 0,
+                    color: 0x00000000,
+                },
+                fill: Hwp5RawBorderFillFill::None,
+            },
+        )],
+        warnings: vec![],
+    };
+    let store = Hwp5StyleStore::from_doc_info(&doc_info);
+    assert!(store.id_mappings.is_none());
+    assert_eq!(store.fonts.len(), 2);
+    assert_eq!(store.char_shapes.len(), 1);
+    assert_eq!(store.para_shapes.len(), 1);
+    assert!(store.tab_defs.is_empty());
+    assert_eq!(store.border_fills.len(), 1);
+}
+
+#[test]
+fn to_hwpx_style_store_empty_fonts_returns_preset() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    assert_eq!(hwpx_store.font_count(), 7);
+    assert_eq!(hwpx_store.char_shape_count(), 0);
+    assert_eq!(hwpx_store.para_shape_count(), 0);
+    assert_eq!(hwpx_store.style_count(), 0);
+}
+
+#[test]
+fn to_hwpx_style_store_preserves_hwp5_indices() {
+    let store = Hwp5StyleStore {
+        id_mappings: Some(Hwp5RawIdMappings {
+            bin_data_count: 0,
+            hangul_font_count: 1,
+            english_font_count: 0,
+            hanja_font_count: 0,
+            japanese_font_count: 0,
+            other_font_count: 0,
+            symbol_font_count: 0,
+            user_font_count: 0,
+            border_fill_count: 0,
+            char_shape_count: 1,
+            tab_def_count: 3,
+            numbering_def_count: 0,
+            bullet_def_count: 0,
+            para_shape_count: 1,
+            style_count: 1,
+            memo_shape_count: None,
+            change_tracking_count: None,
+            change_tracking_author_count: None,
+        }),
+        fonts: vec![Hwp5RawFaceName {
+            property: 0,
+            face_name: "바탕".into(),
+            alternate_font_type: None,
+            alternate_font_name: None,
+            panose1: None,
+            default_font_name: None,
+        }],
+        char_shapes: vec![default_char_shape()],
+        para_shapes: vec![default_para_shape()],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![Hwp5RawStyle {
+            name: "본문".into(),
+            english_name: "Body".into(),
+            kind: 0,
+            next_style_id: 0,
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 0,
+            lock_form: 0,
+        }],
+        border_fills: vec![],
+    };
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    assert_eq!(hwpx_store.font_count(), 1);
+    assert_eq!(hwpx_store.char_shape_count(), 1);
+    assert_eq!(hwpx_store.para_shape_count(), 1);
+    assert_eq!(hwpx_store.style_count(), 1);
+    assert_eq!(hwpx_store.style(0).unwrap().name, "본문");
+}
+
+#[test]
+fn to_hwpx_style_store_projects_numberings_and_warns_on_bullets() {
+    let numbering = Hwp5RawNumberingDef {
+        start: 1,
+        paragraph_heads: vec![Hwp5RawNumberingParaHead {
+            start_number: 1,
+            level: 0,
+            num_format: "DIGIT".into(),
+            text: String::new(),
+            checkable: false,
+        }],
+    };
+
+    let store = Hwp5StyleStore {
+        id_mappings: Some(Hwp5RawIdMappings {
+            bin_data_count: 0,
+            hangul_font_count: 0,
+            english_font_count: 0,
+            hanja_font_count: 0,
+            japanese_font_count: 0,
+            other_font_count: 0,
+            symbol_font_count: 0,
+            user_font_count: 0,
+            border_fill_count: 0,
+            char_shape_count: 0,
+            tab_def_count: 0,
+            numbering_def_count: 1,
+            bullet_def_count: 1,
+            para_shape_count: 0,
+            style_count: 0,
+            memo_shape_count: None,
+            change_tracking_count: None,
+            change_tracking_author_count: None,
+        }),
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![numbering_slot(1, numbering)],
+        bullets: vec![bullet_slot(
+            1,
+            Hwp5RawBulletDef::parse(&make_bullet_def_bytes(false)).unwrap(),
+        )],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert_eq!(hwpx_store.numbering_count(), 1);
+    assert_eq!(hwpx_store.bullet_count(), 1);
+    let bullet = hwpx_store.iter_bullets().next().unwrap();
+    assert_eq!(bullet.id, 1);
+    assert_eq!(bullet.bullet_char, "●");
+    assert_eq!(bullet.checked_char.as_deref(), Some("☑"));
+    assert!(!bullet.use_image);
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. } if *subject == "bullet.projection"
+    )));
+}
+
+#[test]
+fn to_hwpx_style_store_uses_id_mappings_font_buckets() {
+    let mut raw = default_char_shape();
+    raw.font_ids = [1, 0, 0, 0, 0, 0, 0];
+
+    let store = Hwp5StyleStore {
+        id_mappings: Some(Hwp5RawIdMappings {
+            bin_data_count: 0,
+            hangul_font_count: 2,
+            english_font_count: 1,
+            hanja_font_count: 0,
+            japanese_font_count: 0,
+            other_font_count: 0,
+            symbol_font_count: 0,
+            user_font_count: 0,
+            border_fill_count: 0,
+            char_shape_count: 1,
+            tab_def_count: 0,
+            numbering_def_count: 0,
+            bullet_def_count: 0,
+            para_shape_count: 0,
+            style_count: 0,
+            memo_shape_count: None,
+            change_tracking_count: None,
+            change_tracking_author_count: None,
+        }),
+        fonts: vec![
+            Hwp5RawFaceName {
+                property: 0,
+                face_name: "바탕".into(),
+                alternate_font_type: None,
+                alternate_font_name: None,
+                panose1: None,
+                default_font_name: None,
+            },
+            Hwp5RawFaceName {
+                property: 0,
+                face_name: "돋움".into(),
+                alternate_font_type: None,
+                alternate_font_name: None,
+                panose1: None,
+                default_font_name: None,
+            },
+            Hwp5RawFaceName {
+                property: 0,
+                face_name: "Arial".into(),
+                alternate_font_type: None,
+                alternate_font_name: None,
+                panose1: None,
+                default_font_name: None,
+            },
+        ],
+        char_shapes: vec![raw],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    let fonts: Vec<(u32, String, String)> = hwpx_store
+        .iter_fonts()
+        .map(|font| (font.id, font.lang.clone(), font.face_name.clone()))
+        .collect();
+    assert_eq!(
+        fonts,
+        vec![
+            (0, "HANGUL".into(), "바탕".into()),
+            (1, "HANGUL".into(), "돋움".into()),
+            (0, "LATIN".into(), "Arial".into()),
+        ]
+    );
+
+    let cs = hwpx_store
+        .char_shape(hwpforge_foundation::CharShapeIndex::new(0))
+        .unwrap();
+    assert_eq!(cs.font_ref.hangul.get(), 1);
+    assert_eq!(cs.font_ref.latin.get(), 0);
+}
+
+#[test]
+fn bgr_colorref_black_roundtrip() {
+    let color = bgr_colorref_to_color(0x000000);
+    assert_eq!(color, Color::BLACK);
+}
+
+#[test]
+fn hwp5_char_shape_bold_italic() {
+    let mut raw = default_char_shape();
+    raw.property = 0b11; // bold + italic
+    let hwpx = hwp5_char_shape_to_hwpx(&raw);
+    assert!(hwpx.bold);
+    assert!(hwpx.italic);
+}
+
+#[test]
+fn hwp5_char_shape_not_bold_not_italic() {
+    let raw = default_char_shape();
+    let hwpx = hwp5_char_shape_to_hwpx(&raw);
+    assert!(!hwpx.bold);
+    assert!(!hwpx.italic);
+}
+
+#[test]
+fn hwp5_char_shape_single_bit_bold_italic_order() {
+    let mut italic_only = default_char_shape();
+    italic_only.property = 1 << 0;
+    let italic_hwpx = hwp5_char_shape_to_hwpx(&italic_only);
+    assert!(!italic_hwpx.bold);
+    assert!(italic_hwpx.italic);
+
+    let mut bold_only = default_char_shape();
+    bold_only.property = 1 << 1;
+    let bold_hwpx = hwp5_char_shape_to_hwpx(&bold_only);
+    assert!(bold_hwpx.bold);
+    assert!(!bold_hwpx.italic);
+}
+
+#[test]
+fn hwp5_char_shape_maps_supported_style_surface() {
+    let mut raw = default_char_shape();
+    raw.property = (1 << 1)
+        | (1 << 2)
+        | (1 << 8)
+        | (1 << 11)
+        | (1 << 13)
+        | (1 << 15)
+        | (1 << 18)
+        | (1 << 21)
+        | (1 << 25)
+        | (2 << 26)
+        | (1 << 30);
+    raw.underline_color = 0x00112233;
+    raw.strike_color = Some(0x00332211);
+    raw.border_fill_id = Some(7);
+    raw.font_ratios[0] = 80;
+    raw.font_spacings[0] = 10;
+    raw.font_rel_sizes[0] = 90;
+    raw.font_offsets[0] = 15;
+
+    let hwpx = hwp5_char_shape_to_hwpx(&raw);
+
+    assert!(hwpx.bold);
+    assert!(!hwpx.italic);
+    assert_eq!(hwpx.underline_type, UnderlineType::Bottom);
+    assert_eq!(
+        hwpx.underline_color,
+        Some(bgr_colorref_to_color(0x00112233))
+    );
+    assert_eq!(hwpx.strikeout_shape, StrikeoutShape::Dot);
+    assert_eq!(
+        hwpx.strikeout_color,
+        Some(bgr_colorref_to_color(0x00332211))
+    );
+    assert_eq!(hwpx.vertical_position, VerticalPosition::Superscript);
+    assert_eq!(hwpx.outline_type, OutlineType::Solid);
+    assert_eq!(hwpx.shadow_type, ShadowType::Drop);
+    assert_eq!(hwpx.emboss_type, EmbossType::Emboss);
+    assert_eq!(hwpx.engrave_type, EngraveType::None);
+    assert_eq!(hwpx.emphasis, EmphasisType::DotAbove);
+    assert_eq!(hwpx.ratio, 80);
+    assert_eq!(hwpx.spacing, 10);
+    assert_eq!(hwpx.rel_sz, 90);
+    assert_eq!(hwpx.char_offset, 15);
+    assert!(hwpx.use_font_space);
+    assert!(hwpx.use_kerning);
+    assert_eq!(hwpx.border_fill_id, Some(7));
+}
+
+#[test]
+fn hwp5_char_shape_maps_engrave_and_subscript() {
+    let mut raw = default_char_shape();
+    raw.property = (1 << 14) | (1 << 16);
+
+    let hwpx = hwp5_char_shape_to_hwpx(&raw);
+
+    assert_eq!(hwpx.vertical_position, VerticalPosition::Subscript);
+    assert_eq!(hwpx.emboss_type, EmbossType::None);
+    assert_eq!(hwpx.engrave_type, EngraveType::Engrave);
+}
+
+#[test]
+fn hwp5_char_shape_preserves_emboss_and_engrave_together() {
+    let mut raw = default_char_shape();
+    raw.property = (1 << 13) | (1 << 14);
+
+    let hwpx = hwp5_char_shape_to_hwpx(&raw);
+
+    assert_eq!(hwpx.emboss_type, EmbossType::Emboss);
+    assert_eq!(hwpx.engrave_type, EngraveType::Engrave);
+}
+
+#[test]
+fn hwp5_char_shape_warns_on_conflicting_vertical_position_bits() {
+    let mut raw = default_char_shape();
+    raw.property = (1 << 15) | (1 << 16);
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![Hwp5RawFaceName {
+            property: 0,
+            face_name: "함초롬바탕".into(),
+            alternate_font_type: None,
+            alternate_font_name: None,
+            panose1: None,
+            default_font_name: None,
+        }],
+        char_shapes: vec![raw],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert_eq!(
+        hwpx_store
+            .char_shape(CharShapeIndex::new(0))
+            .unwrap()
+            .vertical_position,
+        VerticalPosition::Superscript
+    );
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "style.char_shape.vertical_position"
+                && reason.contains("both superscript and subscript")
+    )));
+}
+
+#[test]
+fn hwp5_char_shape_warns_on_projection_collapses() {
+    let mut raw = default_char_shape();
+    raw.property = (1 << 2) | (1 << 4) | (2 << 11) | (1 << 13) | (1 << 15) | (1 << 18) | (7 << 26);
+    raw.font_ratios[1] = 90;
+    raw.font_spacings[2] = 5;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![Hwp5RawFaceName {
+            property: 0,
+            face_name: "함초롬바탕".into(),
+            alternate_font_type: None,
+            alternate_font_name: None,
+            panose1: None,
+            default_font_name: None,
+        }],
+        char_shapes: vec![raw],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.underline_shape"
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.shadow_kind"
+    )));
+    // Wave 1c: the strike line family is now carried, so the fallback warning
+    // must not fire.
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.strike_shape"
+    )));
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.emboss"
+    )));
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.engrave"
+    )));
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.vertical_position"
+    )));
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.script_scalars"
+    )));
+}
+
+#[test]
+fn hwp5_char_shape_warns_on_shadow_color_and_offset_when_active() {
+    let mut raw = default_char_shape();
+    raw.property = 1 << 11; // shadow active (bits 11-12 carry shadow_kind_raw)
+    raw.shadow_color = 0x0011_2233;
+    raw.shadow_gap_x = 5;
+    raw.shadow_gap_y = -2;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![Hwp5RawFaceName {
+            property: 0,
+            face_name: "함초롬바탕".into(),
+            alternate_font_type: None,
+            alternate_font_name: None,
+            panose1: None,
+            default_font_name: None,
+        }],
+        char_shapes: vec![raw],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "style.char_shape.shadow_color"
+                && reason.contains("0x00112233")
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "style.char_shape.shadow_offset"
+                && reason.contains("dx=5")
+                && reason.contains("dy=-2")
+    )));
+}
+
+#[test]
+fn hwp5_char_shape_skips_shadow_warnings_when_inactive() {
+    let mut raw = default_char_shape();
+    // shadow_kind stays 0 => shadow is inactive
+    raw.shadow_color = 0x00FF_0000;
+    raw.shadow_gap_x = 10;
+    raw.shadow_gap_y = 7;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![Hwp5RawFaceName {
+            property: 0,
+            face_name: "함초롬바탕".into(),
+            alternate_font_type: None,
+            alternate_font_name: None,
+            panose1: None,
+            default_font_name: None,
+        }],
+        char_shapes: vec![raw],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.char_shape.shadow_color"
+                || *subject == "style.char_shape.shadow_offset"
+    )));
+}
+
+#[test]
+fn hwp5_para_shape_alignment_justify() {
+    let raw = default_para_shape(); // property1 bits 2-4 = 0 => Justify
+    let hwpx = hwp5_para_shape_to_hwpx(&raw);
+    assert_eq!(hwpx.alignment, Alignment::Justify);
+}
+
+#[test]
+fn hwp5_para_shape_alignment_left() {
+    let mut raw = default_para_shape();
+    raw.property1 = 1 << 2; // bits 2-4 = 1 => Left
+    let hwpx = hwp5_para_shape_to_hwpx(&raw);
+    assert_eq!(hwpx.alignment, Alignment::Left);
+}
+
+#[test]
+fn hwp5_para_shape_alignment_center() {
+    let mut raw = default_para_shape();
+    raw.property1 = 3 << 2; // bits 2-4 = 3 => Center
+    let hwpx = hwp5_para_shape_to_hwpx(&raw);
+    assert_eq!(hwpx.alignment, Alignment::Center);
+}
+
+#[test]
+fn hwp5_para_shape_alignment_distribute_and_flush() {
+    let mut distribute = default_para_shape();
+    distribute.property1 = 4 << 2;
+    let distribute_hwpx = hwp5_para_shape_to_hwpx(&distribute);
+    assert_eq!(distribute_hwpx.alignment, Alignment::Distribute);
+
+    let mut distribute_flush = default_para_shape();
+    distribute_flush.property1 = 5 << 2;
+    let distribute_flush_hwpx = hwp5_para_shape_to_hwpx(&distribute_flush);
+    assert_eq!(distribute_flush_hwpx.alignment, Alignment::DistributeFlush);
+}
+
+#[test]
+fn hwp5_para_shape_maps_line_spacing_types_and_values() {
+    let mut fixed_old = default_para_shape();
+    fixed_old.property1 = 1;
+    fixed_old.line_spacing = 240;
+    let fixed_old_hwpx = hwp5_para_shape_to_hwpx(&fixed_old);
+    assert_eq!(fixed_old_hwpx.line_spacing_type, LineSpacingType::Fixed);
+    assert_eq!(fixed_old_hwpx.line_spacing, 240);
+
+    let mut between_old = default_para_shape();
+    between_old.property1 = 2;
+    between_old.line_spacing = 333;
+    let between_old_hwpx = hwp5_para_shape_to_hwpx(&between_old);
+    assert_eq!(
+        between_old_hwpx.line_spacing_type,
+        LineSpacingType::BetweenLines
+    );
+    assert_eq!(between_old_hwpx.line_spacing, 333);
+
+    let mut fixed_new = default_para_shape();
+    fixed_new.property3 = Some(1);
+    fixed_new.line_spacing2 = Some(2500);
+    fixed_new.line_spacing = 160;
+    let fixed_new_hwpx = hwp5_para_shape_to_hwpx(&fixed_new);
+    assert_eq!(fixed_new_hwpx.line_spacing_type, LineSpacingType::Fixed);
+    assert_eq!(fixed_new_hwpx.line_spacing, 2500);
+}
+
+#[test]
+fn hwp5_para_shape_maps_break_flags_condense_and_border_fill() {
+    let mut raw = default_para_shape();
+    raw.property1 =
+        (2 << 5) | (1 << 7) | (1 << 8) | (20 << 9) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19);
+    raw.border_fill_id = 5;
+
+    let hwpx = hwp5_para_shape_to_hwpx(&raw);
+
+    assert_eq!(hwpx.break_latin_word, WordBreakType::BreakWord);
+    assert_eq!(hwpx.break_non_latin_word, WordBreakType::BreakWord);
+    assert!(hwpx.snap_to_grid);
+    assert_eq!(hwpx.condense, 20);
+    assert!(hwpx.widow_orphan);
+    assert!(hwpx.keep_with_next);
+    assert!(hwpx.keep_lines_together);
+    assert_eq!(hwpx.break_type, BreakType::Page);
+    assert_eq!(hwpx.border_fill_id, Some(BorderFillIndex::new(5)));
+}
+
+#[test]
+fn hwp5_para_shape_warns_on_unsupported_line_spacing_and_carries_latin_hyphenation() {
+    let mut raw = default_para_shape();
+    // bits 5-6 = 1 → HYPHENATION (Wave 1d carry).
+    // property3 = 4 → an unknown line-spacing kind (raw > 3) so the
+    // projection fallback warning still fires (Wave 2a moved raw=3
+    // out of "unsupported" into AtLeast — see the AtLeast carry test
+    // below).
+    raw.property1 = 1 << 5;
+    raw.property3 = Some(4);
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![raw],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.para_shape.line_spacing"
+    )));
+    // After Wave 1d the HYPHENATION case is carried, not warned.
+    assert!(
+        !warnings.iter().any(|warning| matches!(
+            warning,
+            Hwp5Warning::ProjectionFallback { subject, .. }
+                if *subject == "style.para_shape.break_latin_word"
+        )),
+        "break_latin_word projection fallback must not fire for raw=1 (HYPHENATION) after Wave 1d"
+    );
+    let hwpx = hwpx_store
+        .para_shape(hwpforge_foundation::ParaShapeIndex::new(0))
+        .expect("projected para shape 0 must exist");
+    assert_eq!(hwpx.break_latin_word, WordBreakType::Hyphenation);
+}
+
+#[test]
+fn hwp5_para_shape_carries_at_least_line_spacing_without_warning() {
+    use hwpforge_foundation::LineSpacingType;
+
+    let mut raw = default_para_shape();
+    // property3 = 3 → AT_LEAST (Wave 2a carry, was previously
+    // collapsed to Percentage with a ProjectionFallback warning).
+    raw.property3 = Some(3);
+    raw.line_spacing = 2400;
+    raw.line_spacing2 = Some(2400);
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![raw],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert!(
+        !warnings.iter().any(|warning| matches!(
+            warning,
+            Hwp5Warning::ProjectionFallback { subject, .. }
+                if *subject == "style.para_shape.line_spacing"
+        )),
+        "line_spacing projection fallback must not fire for raw=3 (AT_LEAST) after Wave 2a"
+    );
+
+    let hwpx = hwpx_store
+        .para_shape(hwpforge_foundation::ParaShapeIndex::new(0))
+        .expect("projected para shape 0 must exist");
+    assert_eq!(hwpx.line_spacing_type, LineSpacingType::AtLeast);
+    assert_eq!(hwpx.line_spacing, 2400);
+}
+
+#[test]
+fn hwp5_para_shape_warns_on_unknown_latin_break_mode_3() {
+    let mut raw = default_para_shape();
+    // bits 5-6 = 3 → unspecified, still warns + collapses to KEEP_WORD
+    raw.property1 = 3 << 5;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![raw],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "style.para_shape.break_latin_word" && reason.contains("mode 3")
+    )));
+    let hwpx = hwpx_store
+        .para_shape(hwpforge_foundation::ParaShapeIndex::new(0))
+        .expect("projected para shape 0 must exist");
+    assert_eq!(hwpx.break_latin_word, WordBreakType::KeepWord);
+}
+
+#[test]
+fn hwp5_para_shape_warns_on_dropped_border_and_spacing_flags() {
+    let mut raw = default_para_shape();
+    raw.property1 = (2 << 20) | (1 << 22) | (1 << 28) | (1 << 29);
+    raw.property2 = Some((1 << 4) | (1 << 5));
+    raw.border_offset_left = 10;
+    raw.border_offset_right = -20;
+    raw.border_offset_top = 30;
+    raw.border_offset_bottom = -40;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![raw],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.para_shape.vertical_align"
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.para_shape.font_line_height"
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "style.para_shape.auto_spacing"
+                && reason.contains("kr_eng")
+                && reason.contains("kr_num")
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "style.para_shape.border_offsets"
+                && reason.contains("10")
+                && reason.contains("-20")
+                && reason.contains("30")
+                && reason.contains("-40")
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.para_shape.border_connect"
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. }
+            if *subject == "style.para_shape.border_ignore_margin"
+    )));
+}
+
+#[test]
+fn hwp5_para_shape_heading_bits_map_to_kind_level_and_ref() {
+    // Task #121 (Wave 12p): HWP5 wire bit 25-27 is a 3-bit zero-based
+    // ordinal (`0..=7`) — the previous `saturating_sub(1)` assumption was
+    // wrong (cf. Codex-architect review + native sample-outline-9levels.hwpx
+    // fixture: paraPr id=2 → level=0 = first outline, id=3 → level=1, …).
+    let mut raw = default_para_shape();
+    raw.property1 = (1 << 23) | (5 << 25);
+    raw.numbering_bullet_id = 7;
+    assert_eq!(raw.heading_kind(), HeadingType::Outline);
+    assert_eq!(raw.heading_level(), 5);
+    assert_eq!(raw.list_ref_id(), 7);
+    let hwpx = hwp5_para_shape_to_hwpx(&raw);
+    assert_eq!(hwpx.heading_type, HeadingType::Outline);
+    assert_eq!(hwpx.heading_id_ref, 0);
+    assert_eq!(hwpx.heading_level, 5);
+
+    raw.property1 = (2 << 23) | (3 << 25);
+    assert_eq!(raw.heading_kind(), HeadingType::Number);
+    assert_eq!(raw.heading_level(), 3);
+
+    raw.property1 = (3 << 23) | (1 << 25);
+    assert_eq!(raw.heading_kind(), HeadingType::Bullet);
+    assert_eq!(raw.heading_level(), 1);
+
+    raw.property1 = 0;
+    assert_eq!(raw.heading_kind(), HeadingType::None);
+    assert_eq!(raw.heading_level(), 0);
+
+    let mut raw = default_para_shape();
+    raw.property1 = (3 << 23) | (2 << 25);
+    raw.numbering_bullet_id = 4;
+    let hwpx = hwp5_para_shape_to_hwpx(&raw);
+    assert_eq!(hwpx.heading_type, HeadingType::Bullet);
+    assert_eq!(hwpx.heading_id_ref, 4);
+    assert_eq!(hwpx.heading_level, 2);
+}
+
+#[test]
+fn hwp5_numbering_def_parse_preserves_core_list_semantics() {
+    let data = make_numbering_def_bytes(
+        HwpVersion::new(5, 1, 0, 0),
+        &[
+            ("DIGIT", "^1."),
+            ("HANGUL_SYLLABLE", "^2."),
+            ("DIGIT", "^3)"),
+            ("DIGIT", "(^4)"),
+            ("DIGIT", "(^5)"),
+            ("DIGIT", "^6"),
+            ("DIGIT", ""),
+            ("CIRCLED_DIGIT", "^8"),
+            ("HANGUL_JAMO", ""),
+            ("ROMAN_SMALL", ""),
+        ],
+        2,
+    );
+    let numbering = Hwp5RawNumberingDef::parse(&data, &HwpVersion::new(5, 1, 0, 0)).unwrap();
+    assert_eq!(numbering.start, 2);
+    assert_eq!(numbering.paragraph_heads.len(), 10);
+    assert_eq!(numbering.paragraph_heads[0].level, 0);
+    assert_eq!(numbering.paragraph_heads[0].start_number, 1);
+    assert_eq!(numbering.paragraph_heads[1].num_format, "HANGUL_SYLLABLE");
+    assert_eq!(numbering.paragraph_heads[0].text, "^1.");
+    assert_eq!(numbering.paragraph_heads[7].num_format, "CIRCLED_DIGIT");
+    assert_eq!(numbering.paragraph_heads[7].text, "^8");
+    let core = numbering.to_core_numbering_def(1);
+    assert_eq!(core.id, 1);
+    assert_eq!(core.start, 2);
+    assert_eq!(core.levels.len(), 10);
+    assert_eq!(core.levels[0].level, 1);
+    assert_eq!(core.levels[0].start, 1);
+    assert_eq!(core.levels[0].text, "^1.");
+    assert_eq!(
+        core.levels[1].num_format,
+        hwpforge_foundation::NumberFormatType::HangulSyllable
+    );
+}
+
+#[test]
+fn hwp5_numbering_def_tolerates_trailing_bytes() {
+    // A valid NumberingDef payload followed by extra trailing bytes (e.g. a
+    // future 5.x sub-version field we don't yet decode) must parse OK rather
+    // than hard-erroring the whole record — matching CharShape/ParaShape
+    // sibling parsers (E1 #5).
+    let version = HwpVersion::new(5, 1, 0, 0);
+    let mut data = make_numbering_def_bytes(
+        version,
+        &[
+            ("DIGIT", "^1."),
+            ("DIGIT", "^2."),
+            ("DIGIT", "^3."),
+            ("DIGIT", "^4."),
+            ("DIGIT", "^5."),
+            ("DIGIT", "^6."),
+            ("DIGIT", "^7."),
+            ("DIGIT", "^8."),
+            ("DIGIT", "^9."),
+            ("DIGIT", "^10."),
+        ],
+        3,
+    );
+    // No-trailing case: still Ok (regression).
+    let no_trailing = Hwp5RawNumberingDef::parse(&data, &version).unwrap();
+    assert_eq!(no_trailing.start, 3);
+    assert_eq!(no_trailing.paragraph_heads.len(), 10);
+
+    // Append unexpected trailing bytes.
+    data.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+    let with_trailing = Hwp5RawNumberingDef::parse(&data, &version)
+        .expect("trailing bytes must be tolerated, not hard-error");
+    // The leading fields must decode identically despite the trailing bytes.
+    assert_eq!(with_trailing.start, 3);
+    assert_eq!(with_trailing.paragraph_heads.len(), 10);
+    assert_eq!(with_trailing.paragraph_heads[0].text, "^1.");
+    assert_eq!(with_trailing.paragraph_heads[9].text, "^10.");
+}
+
+#[test]
+fn hwp5_para_shape_keeps_builtin_tab_ids() {
+    for tab_def_id in 0..=2 {
+        let mut raw = default_para_shape();
+        raw.tab_def_id = tab_def_id;
+        let hwpx = hwp5_para_shape_to_hwpx(&raw);
+        assert_eq!(hwpx.tab_pr_id_ref, tab_def_id as u32);
+    }
+}
+
+#[test]
+fn hwp5_para_shape_preserves_custom_tab_ids() {
+    let mut raw = default_para_shape();
+    raw.tab_def_id = 3;
+    let hwpx = hwp5_para_shape_to_hwpx(&raw);
+    assert_eq!(hwpx.tab_pr_id_ref, 3);
+}
+
+#[test]
+fn hwp5_tab_def_maps_stops_and_auto_flags() {
+    // Coverage matrix below mirrors what 한컴 actually writes (Wave 4
+    // tab-fidelity hotfix). `position` is halved on the way through
+    // `hwp5_tab_position_to_hwp_unit` because the HWPX encoder treats
+    // `TabStop.position` as HwpUnitChar (= HWP5 raw HwpUnit / 2). The
+    // leader mapping was rebuilt from openhwp + the
+    // `tests/fixtures/user_samples/tabs/sample-tab.hwp{,x}` truth pair
+    // — see `.docs/research/2026-05-26_tab_fidelity_bugs.md` (Bug B1+B2)
+    // for the empirical evidence.
+    let raw = Hwp5RawTabDef {
+        property: 0b11,
+        tab_stops: vec![
+            // fill_type=2 → openhwp IR LongDash → HWPX "DASH_DOT_DOT"
+            hwpforge_smithy_hwp5::schema::header::Hwp5RawTabStop {
+                position: 4000,
+                tab_type: 0,
+                fill_type: 2,
+            },
+            // fill_type=5 is undefined in the empirical mapping → falls
+            // back to "NONE" (was "LONG_DASH" before the fix; that was
+            // incorrect — see Bug B2)
+            hwpforge_smithy_hwp5::schema::header::Hwp5RawTabStop {
+                position: 8000,
+                tab_type: 3,
+                fill_type: 5,
+            },
+        ],
+    };
+
+    let hwpx = hwp5_tab_def_to_hwpx(3, &raw);
+    assert_eq!(hwpx.id, 3);
+    assert!(hwpx.auto_tab_left);
+    assert!(hwpx.auto_tab_right);
+    assert_eq!(hwpx.stops.len(), 2);
+    assert_eq!(
+        hwpx.stops[0].position.as_i32(),
+        2000,
+        "raw 4000 HwpUnit → 2000 HwpUnitChar"
+    );
+    assert_eq!(hwpx.stops[0].align, TabAlign::Left);
+    assert_eq!(hwpx.stops[0].leader.as_hwpx_str(), "DASH_DOT_DOT");
+    assert_eq!(
+        hwpx.stops[1].position.as_i32(),
+        4000,
+        "raw 8000 HwpUnit → 4000 HwpUnitChar"
+    );
+    assert_eq!(hwpx.stops[1].align, TabAlign::Decimal);
+    assert_eq!(hwpx.stops[1].leader.as_hwpx_str(), "NONE");
+}
+
+#[test]
+fn to_hwpx_style_store_carries_tab_defs() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![parsed_tab_slot(
+            0,
+            Hwp5RawTabDef {
+                property: 0b01,
+                tab_stops: vec![hwpforge_smithy_hwp5::schema::header::Hwp5RawTabStop {
+                    position: 12000,
+                    tab_type: 1,
+                    fill_type: 1,
+                }],
+            },
+        )],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    let tabs: Vec<_> = hwpx_store.iter_tabs().cloned().collect();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].id, 0);
+    assert!(tabs[0].auto_tab_left);
+    assert_eq!(tabs[0].stops.len(), 1);
+    assert_eq!(tabs[0].stops[0].align, TabAlign::Right);
+    // HWP5 fill_type=1 → openhwp IR Dot → HWPX "DOT" (Bug B2 fix).
+    assert_eq!(tabs[0].stops[0].leader.as_hwpx_str(), "DOT");
+    // HWP5 raw position 12000 HwpUnit halves to 6000 HwpUnitChar (Bug B1 fix).
+    assert_eq!(tabs[0].stops[0].position.as_i32(), 6000);
+}
+
+#[test]
+fn to_hwpx_style_store_warns_when_id_mappings_tab_count_disagrees() {
+    let store = Hwp5StyleStore {
+        id_mappings: Some(Hwp5RawIdMappings {
+            bin_data_count: 0,
+            hangul_font_count: 0,
+            english_font_count: 0,
+            hanja_font_count: 0,
+            japanese_font_count: 0,
+            other_font_count: 0,
+            symbol_font_count: 0,
+            user_font_count: 0,
+            border_fill_count: 0,
+            char_shape_count: 0,
+            tab_def_count: 4,
+            numbering_def_count: 0,
+            bullet_def_count: 0,
+            para_shape_count: 0,
+            style_count: 0,
+            memo_shape_count: None,
+            change_tracking_count: None,
+            change_tracking_author_count: None,
+        }),
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![parsed_tab_slot(
+            0,
+            Hwp5RawTabDef {
+                property: 0,
+                tab_stops: vec![],
+            },
+        )],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "tab_def.count"
+                && reason.contains("declares 4")
+                && reason.contains("parsed 1")
+    )));
+}
+
+#[test]
+fn to_hwpx_style_store_warns_on_unknown_tab_codes() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![parsed_tab_slot(
+            0,
+            Hwp5RawTabDef {
+                property: 0,
+                tab_stops: vec![hwpforge_smithy_hwp5::schema::header::Hwp5RawTabStop {
+                    position: 12000,
+                    tab_type: 9,
+                    fill_type: 99,
+                }],
+            },
+        )],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "tab_def.align"
+                && reason.contains("tab_type 9")
+    )));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "tab_def.leader"
+                && reason.contains("fill_type 99")
+    )));
+}
+
+#[test]
+fn fixture_sample_tab_hwp_has_expected_raw_custom_tab_def() {
+    let store = fixture_doc_info("user_samples/tabs/sample-tab.hwp");
+    assert_eq!(store.tab_defs.len(), 4);
+
+    let custom = store.tab_defs[3]
+        .tab_def
+        .as_ref()
+        .expect("custom slot should parse");
+    assert_eq!(custom.property, 0);
+    assert_eq!(custom.tab_stops.len(), 1);
+    assert_eq!(custom.tab_stops[0].position, 30000);
+    assert_eq!(custom.tab_stops[0].tab_type, 0);
+    assert_eq!(custom.tab_stops[0].fill_type, 3);
+}
+
+#[test]
+fn fixture_mixed_lists_preserve_numbering_and_bullet_slots() {
+    let store = fixture_doc_info("user_samples/lists/sample-mixed-lists-with-outline.hwp");
+    assert!(
+        !store.numberings.is_empty(),
+        "fixture must expose numbering slots"
+    );
+    assert!(
+        !store.bullets.is_empty(),
+        "fixture must expose bullet slots"
+    );
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert!(hwpx_store.numbering_count() >= 1);
+    assert!(hwpx_store.bullet_count() >= 1);
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. } if *subject == "bullet.projection"
+    )));
+}
+
+#[test]
+fn fixture_checkable_multiline_para_shapes_preserve_checked_item_state() {
+    let store = fixture_doc_info("user_samples/sample-checkable-bullet-multiline.hwp");
+    assert!(
+        !store.para_shapes[20].checked(),
+        "unchecked task paragraph should stay unchecked"
+    );
+    assert!(
+        store.para_shapes[21].checked(),
+        "checked task paragraph should expose the item bit"
+    );
+    assert!(
+        !store.para_shapes[22].checked(),
+        "continuation paragraph must not be treated as checked"
+    );
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. } if *subject == "bullet.projection"
+    )));
+    assert!(
+        !hwpx_store
+            .para_shape(ParaShapeIndex::new(20))
+            .unwrap()
+            .checked
+    );
+    assert!(
+        hwpx_store
+            .para_shape(ParaShapeIndex::new(21))
+            .unwrap()
+            .checked
+    );
+    assert!(
+        !hwpx_store
+            .para_shape(ParaShapeIndex::new(22))
+            .unwrap()
+            .checked
+    );
+}
+
+#[test]
+fn to_hwpx_style_store_warns_when_para_shape_references_missing_custom_tab_def() {
+    let mut para = default_para_shape();
+    para.tab_def_id = 9;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![para],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![parsed_tab_slot(
+            0,
+            Hwp5RawTabDef {
+                property: 0,
+                tab_stops: vec![],
+            },
+        )],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert_eq!(
+        hwpx_store
+            .para_shape(ParaShapeIndex::new(0))
+            .unwrap()
+            .tab_pr_id_ref,
+        0
+    );
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "tab_def.ref"
+                && reason.contains("missing tab definition id 9")
+    )));
+}
+
+#[test]
+fn to_hwpx_style_store_emits_placeholder_for_invalid_tab_slot() {
+    let mut para = default_para_shape();
+    para.tab_def_id = 3;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![para],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![invalid_tab_slot(3)],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert_eq!(
+        hwpx_store
+            .para_shape(ParaShapeIndex::new(0))
+            .unwrap()
+            .tab_pr_id_ref,
+        3
+    );
+    let tabs: Vec<_> = hwpx_store.iter_tabs().cloned().collect();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].id, 3);
+    assert!(tabs[0].stops.is_empty());
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ParserFallback { subject, reason }
+            if *subject == "tab_def.slot"
+                && reason.contains("slot 3")
+    )));
+}
+
+#[test]
+fn to_hwpx_style_store_warns_and_clamps_out_of_range_tab_position() {
+    // Threshold doubles after Bug B1: the HWP5 raw position is halved
+    // before clamping into `HwpUnit::MAX_VALUE`, so to keep this test
+    // exercising the clamp path the input must be > 2 * MAX_VALUE.
+    let oversize = (hwpforge_foundation::HwpUnit::MAX_VALUE as u32)
+        .saturating_mul(2)
+        .saturating_add(2);
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![parsed_tab_slot(
+            3,
+            Hwp5RawTabDef {
+                property: 0,
+                tab_stops: vec![hwpforge_smithy_hwp5::schema::header::Hwp5RawTabStop {
+                    position: oversize,
+                    tab_type: 0,
+                    fill_type: 0,
+                }],
+            },
+        )],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    let tabs: Vec<_> = hwpx_store.iter_tabs().cloned().collect();
+    assert_eq!(
+        tabs[0].stops[0].position.as_i32(),
+        hwpforge_foundation::HwpUnit::MAX_VALUE
+    );
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, reason }
+            if *subject == "tab_def.position"
+                && reason.contains("out-of-range position")
+    )));
+}
+
+#[test]
+fn to_hwpx_style_store_preserves_builtin_para_shape_tab_refs_without_warning() {
+    let mut para = default_para_shape();
+    para.tab_def_id = 2;
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![para],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert_eq!(
+        hwpx_store
+            .para_shape(ParaShapeIndex::new(0))
+            .unwrap()
+            .tab_pr_id_ref,
+        2
+    );
+    assert!(!warnings.iter().any(|warning| matches!(
+        warning,
+        Hwp5Warning::ProjectionFallback { subject, .. } if *subject == "tab_def.ref"
+    )));
+}
+
+#[test]
+fn to_hwpx_style_store_materializes_custom_border_fills() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![
+            border_fill_slot(
+                1,
+                Hwp5RawBorderFill {
+                    property: 0,
+                    three_d: false,
+                    shadow: false,
+                    slash_diagonal_shape: 0,
+                    back_slash_diagonal_shape: 0,
+                    center_line: false,
+                    left: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 1,
+                        color: 0x00000000,
+                    },
+                    right: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 1,
+                        color: 0x00000000,
+                    },
+                    top: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 1,
+                        color: 0x00000000,
+                    },
+                    bottom: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 10,
+                        color: 0x00000000,
+                    },
+                    diagonal: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 0,
+                        color: 0x00000000,
+                    },
+                    fill: Hwp5RawBorderFillFill::None,
+                },
+            ),
+            border_fill_slot(
+                2,
+                Hwp5RawBorderFill {
+                    property: 0,
+                    three_d: false,
+                    shadow: false,
+                    slash_diagonal_shape: 0,
+                    back_slash_diagonal_shape: 0,
+                    center_line: false,
+                    left: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    right: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    top: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    bottom: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    diagonal: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 0,
+                        color: 0x00000000,
+                    },
+                    fill: Hwp5RawBorderFillFill::Color(Hwp5RawColorFill {
+                        background_color: 0x004CBF85,
+                        pattern_color: 0xC0FF_FFFF,
+                        pattern_kind: Hwp5FillPatternKind::None,
+                        alpha: 0,
+                        extra_data: Vec::new(),
+                    }),
+                },
+            ),
+        ],
+    };
+
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    assert_eq!(hwpx_store.border_fill_count(), 2);
+    let fourth = hwpx_store.border_fill(1).unwrap();
+    assert_eq!(fourth.bottom.width, "1.0 mm");
+    assert_eq!(fourth.fill, None);
+    let fifth = hwpx_store.border_fill(2).unwrap();
+    assert_eq!(fifth.left.width, "3.0 mm");
+    assert!(matches!(
+        fifth.fill,
+        Some(HwpxFill::WinBrush {
+            ref face_color,
+            ref hatch_color,
+            ref alpha,
+        })
+            if face_color == "#85BF4C"
+                && hatch_color == "#C0FFFFFF"
+                && alpha == "0"
+    ));
+    assert!(fifth.fill_hatch_style.is_none());
+}
+
+#[test]
+fn to_hwpx_style_store_preserves_border_fill_ids_when_middle_slot_is_missing() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![
+            border_fill_slot(
+                1,
+                Hwp5RawBorderFill {
+                    property: 0,
+                    three_d: false,
+                    shadow: false,
+                    slash_diagonal_shape: 0,
+                    back_slash_diagonal_shape: 0,
+                    center_line: false,
+                    left: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 1,
+                        color: 0x00000000,
+                    },
+                    right: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 1,
+                        color: 0x00000000,
+                    },
+                    top: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 1,
+                        color: 0x00000000,
+                    },
+                    bottom: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 1,
+                        color: 0x00000000,
+                    },
+                    diagonal: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::None,
+                        width: 0,
+                        color: 0x00000000,
+                    },
+                    fill: Hwp5RawBorderFillFill::None,
+                },
+            ),
+            Hwp5DocInfoBorderFillSlot { id: 2, fill: None },
+            border_fill_slot(
+                3,
+                Hwp5RawBorderFill {
+                    property: 0,
+                    three_d: false,
+                    shadow: false,
+                    slash_diagonal_shape: 0,
+                    back_slash_diagonal_shape: 0,
+                    center_line: false,
+                    left: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    right: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    top: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    bottom: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::Solid,
+                        width: 13,
+                        color: 0x00000000,
+                    },
+                    diagonal: Hwp5RawBorderLine {
+                        kind: Hwp5BorderLineKind::None,
+                        width: 0,
+                        color: 0x00000000,
+                    },
+                    fill: Hwp5RawBorderFillFill::None,
+                },
+            ),
+        ],
+    };
+
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    assert_eq!(hwpx_store.border_fill_count(), 3);
+    assert_eq!(hwpx_store.border_fill(1).unwrap().id, 1);
+    assert_eq!(hwpx_store.border_fill(2).unwrap().id, 2);
+    assert_eq!(hwpx_store.border_fill(3).unwrap().id, 3);
+    assert_eq!(hwpx_store.border_fill(2).unwrap().fill, None);
+    assert_eq!(hwpx_store.border_fill(2).unwrap().diagonal, None);
+    assert_eq!(hwpx_store.border_fill(2).unwrap().slash.border_type, "NONE");
+    assert_eq!(
+        hwpx_store.border_fill(2).unwrap().back_slash.border_type,
+        "NONE"
+    );
+    assert_eq!(hwpx_store.border_fill(3).unwrap().left.width, "3.0 mm");
+}
+
+#[test]
+fn to_hwpx_style_store_materializes_pattern_fill_hatch_style() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![border_fill_slot(
+            1,
+            Hwp5RawBorderFill {
+                property: 0,
+                three_d: false,
+                shadow: false,
+                slash_diagonal_shape: 0,
+                back_slash_diagonal_shape: 0,
+                center_line: false,
+                left: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                right: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                top: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                bottom: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::Solid,
+                    width: 1,
+                    color: 0x00000000,
+                },
+                diagonal: Hwp5RawBorderLine {
+                    kind: Hwp5BorderLineKind::None,
+                    width: 0,
+                    color: 0x00000000,
+                },
+                fill: Hwp5RawBorderFillFill::Color(Hwp5RawColorFill {
+                    background_color: 0x00FFD700,
+                    pattern_color: 0x00000000,
+                    pattern_kind: Hwp5FillPatternKind::Horizontal,
+                    alpha: 0,
+                    extra_data: Vec::new(),
+                }),
+            },
+        )],
+    };
+
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    assert!(matches!(
+        hwpx_store.border_fill(1).unwrap().fill,
+        Some(HwpxFill::WinBrush { .. })
+    ));
+    assert_eq!(
+        hwpx_store
+            .border_fill(1)
+            .unwrap()
+            .fill_hatch_style
+            .as_deref(),
+        Some("HORIZONTAL")
+    );
+}
+
+#[test]
+fn to_hwpx_style_store_materializes_gradient_fill() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![border_fill_slot(
+            4,
+            Hwp5RawBorderFill {
+                property: 0,
+                three_d: false,
+                shadow: false,
+                slash_diagonal_shape: 0,
+                back_slash_diagonal_shape: 0,
+                center_line: false,
+                left: none_border_line(),
+                right: none_border_line(),
+                top: none_border_line(),
+                bottom: none_border_line(),
+                diagonal: none_border_line(),
+                fill: Hwp5RawBorderFillFill::Gradation(Hwp5RawGradationFill {
+                    gradation_type: Hwp5GradationType::Linear,
+                    angle: 90,
+                    center_x: 0,
+                    center_y: 0,
+                    blur: 0,
+                    colors: vec![0x00FF0000, 0x0000FF00],
+                    shape: None,
+                    blur_center: Some(50),
+                    extra_data: Vec::new(),
+                }),
+            },
+        )],
+    };
+
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    assert!(matches!(
+        hwpx_store.border_fill(4).unwrap().gradient_fill,
+        Some(ref fill)
+            if fill.gradient_type == GradientType::Linear
+                && fill.angle == 90
+                && fill.center_x == 0
+                && fill.center_y == 0
+                && fill.step == 255
+                && fill.step_center == 50
+                && fill.alpha == 0
+                && fill.colors == vec![Color::from_raw(0x00FF0000), Color::from_raw(0x0000FF00)]
+    ));
+    assert!(hwpx_store.border_fill(4).unwrap().fill.is_none());
+}
+
+#[test]
+fn to_hwpx_style_store_image_fill_round_trips_correctly() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![border_fill_slot(
+            4,
+            Hwp5RawBorderFill {
+                property: 0,
+                three_d: false,
+                shadow: false,
+                slash_diagonal_shape: 0,
+                back_slash_diagonal_shape: 0,
+                center_line: false,
+                left: none_border_line(),
+                right: none_border_line(),
+                top: none_border_line(),
+                bottom: none_border_line(),
+                diagonal: none_border_line(),
+                fill: Hwp5RawBorderFillFill::Image(Hwp5RawImageFill {
+                    mode: Hwp5FillImageMode::TileAll,
+                    brightness: 0,
+                    contrast: 0,
+                    effect: Hwp5FillImageEffect::RealPic,
+                    bindata_id: 1,
+                    extra_data: Vec::new(),
+                }),
+            },
+        )],
+    };
+
+    let hwpx_store = crate::hwp5_style_store_to_hwpx(&store).0;
+    assert!(matches!(
+        hwpx_store.border_fill(4).unwrap().image_fill,
+        Some(ref fill)
+            if fill.mode == "TILE"
+                && fill.binary_item_id_ref == "BIN0001"
+                && fill.bright == 0
+                && fill.contrast == 0
+                && fill.effect == "REAL_PIC"
+                && fill.alpha == 0
+    ));
+    assert!(hwpx_store.border_fill(4).unwrap().fill.is_none());
+    // NOTE: border_fill_image_binary_ids() is pub(crate) in hwpforge-smithy-hwp5
+    // and cannot be called from hwpforge-convert tests without adding a new pub item.
+    // The assertion is preserved here as a comment for documentation:
+    // assert_eq!(store.border_fill_image_binary_ids().into_iter().collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn fixture_table_16_image_fill_reports_raw_image_fill_mode() {
+    let image_fill = fixture_image_fill("table_16_image_fill.hwp");
+    assert_eq!(image_fill.bindata_id, 1);
+    assert_eq!(image_fill.mode, Hwp5FillImageMode::Resize);
+}
+
+#[test]
+fn fixture_table_16b_image_fill_center_reports_raw_image_fill_mode() {
+    let image_fill = fixture_image_fill("table_16b_image_fill_center.hwp");
+    assert_eq!(image_fill.bindata_id, 1);
+    assert_eq!(image_fill.mode, Hwp5FillImageMode::Center);
+}
+
+#[test]
+fn fixture_table_16c_image_fill_tile_reports_raw_image_fill_mode() {
+    let image_fill = fixture_image_fill("table_16c_image_fill_tile.hwp");
+    assert_eq!(image_fill.bindata_id, 1);
+    assert_eq!(image_fill.mode, Hwp5FillImageMode::TileAll);
+}
+
+#[test]
+fn fixture_table_18_image_fill_zoom_reports_raw_image_fill_mode() {
+    let image_fill = fixture_image_fill("table_18_public_document_composite.hwp");
+    assert_eq!(image_fill.bindata_id, 1);
+    assert_eq!(image_fill.mode, Hwp5FillImageMode::Zoom);
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// parse_outline_style_name
+// ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn parse_outline_style_name_returns_level_for_korean_prefix_with_space() {
+    assert_eq!(crate::parse_outline_style_name("개요 1"), Some(1));
+    assert_eq!(crate::parse_outline_style_name("개요 7"), Some(7));
+    assert_eq!(crate::parse_outline_style_name("개요 10"), Some(10));
+}
+
+#[test]
+fn parse_outline_style_name_returns_level_for_korean_prefix_without_space() {
+    assert_eq!(crate::parse_outline_style_name("개요1"), Some(1));
+    assert_eq!(crate::parse_outline_style_name("개요9"), Some(9));
+}
+
+#[test]
+fn parse_outline_style_name_returns_level_for_english_prefix() {
+    assert_eq!(crate::parse_outline_style_name("Outline 3"), Some(3));
+    assert_eq!(crate::parse_outline_style_name("Outline3"), Some(3));
+    assert_eq!(crate::parse_outline_style_name("Outline 10"), Some(10));
+}
+
+#[test]
+fn parse_outline_style_name_returns_none_for_unrelated_names() {
+    assert_eq!(crate::parse_outline_style_name("본문"), None);
+    assert_eq!(crate::parse_outline_style_name("Body"), None);
+    assert_eq!(crate::parse_outline_style_name("개요"), None);
+    assert_eq!(crate::parse_outline_style_name("Outline"), None);
+    assert_eq!(crate::parse_outline_style_name(""), None);
+}
+
+#[test]
+fn parse_outline_style_name_trims_leading_trailing_whitespace() {
+    assert_eq!(crate::parse_outline_style_name("  개요 2  "), Some(2));
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// apply_outline_style_level_overrides (via hwp5_style_store_to_hwpx)
+// ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn apply_outline_style_level_overrides_bumps_level_from_style_name() {
+    // "개요 7" → level_one_based=7 → level_zero_based=6.
+    // The para shape has Outline kind (bits 23-24=1) with wire-capped level=6
+    // (bits 25-27=6). After override heading_level must equal 6.
+    let mut para = default_para_shape();
+    // bits 23-24 = 0b01 → Outline; bits 25-27 = 0b110 → level 6
+    para.property1 = (1u32 << 23) | (6u32 << 25);
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![para],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![Hwp5RawStyle {
+            name: "개요 7".into(),
+            english_name: "Outline7".into(),
+            kind: 0,
+            next_style_id: 0,
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 0,
+            lock_form: 0,
+        }],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, _warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    let ps = hwpx_store.para_shape(ParaShapeIndex::new(0)).unwrap();
+    assert_eq!(
+        ps.heading_level, 6,
+        "override from '개요 7' must set heading_level=6"
+    );
+}
+
+#[test]
+fn apply_outline_style_level_overrides_skips_non_outline_heading_type() {
+    // A Number-type paraPr pointing at an "개요 N" style must not be overridden.
+    let mut para = default_para_shape();
+    // bits 23-24 = 0b10 → Number; bits 25-27 = 2 → level 2
+    para.property1 = (2u32 << 23) | (2u32 << 25);
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![para],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![Hwp5RawStyle {
+            name: "개요 7".into(),
+            english_name: "Outline7".into(),
+            kind: 0,
+            next_style_id: 0,
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 0,
+            lock_form: 0,
+        }],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, _warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    let ps = hwpx_store.para_shape(ParaShapeIndex::new(0)).unwrap();
+    // heading_level must remain 2 — Number kind is skipped
+    assert_eq!(
+        ps.heading_level, 2,
+        "Number-kind paraPr must not be overridden"
+    );
+}
+
+#[test]
+fn apply_outline_style_level_overrides_silently_skips_out_of_bounds_para_shape_id() {
+    // Style references a para_shape_id that exceeds the store — must not panic.
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![], // empty
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![Hwp5RawStyle {
+            name: "개요 3".into(),
+            english_name: "Outline3".into(),
+            kind: 0,
+            next_style_id: 0,
+            lang_id: 1042,
+            para_shape_id: 99, // out of bounds
+            char_shape_id: 0,
+            lock_form: 0,
+        }],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, _) = crate::hwp5_style_store_to_hwpx(&store);
+    assert_eq!(
+        hwpx_store.para_shape_count(),
+        0,
+        "no crash — para_shape_count stays 0"
+    );
+}
+
+#[test]
+fn apply_outline_style_level_overrides_skips_char_kind_styles() {
+    // kind=1 is a character style — must be skipped entirely.
+    let mut para = default_para_shape();
+    para.property1 = (1u32 << 23) | (1u32 << 25); // Outline, level 1
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![para],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![Hwp5RawStyle {
+            name: "개요 9".into(),
+            english_name: "Outline9".into(),
+            kind: 1, // character style — skip
+            next_style_id: 0,
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 0,
+            lock_form: 0,
+        }],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, _) = crate::hwp5_style_store_to_hwpx(&store);
+    let ps = hwpx_store.para_shape(ParaShapeIndex::new(0)).unwrap();
+    // heading_level stays 1 (decoded from property1 bits 25-27=1)
+    assert_eq!(
+        ps.heading_level, 1,
+        "char-style entry must not trigger outline override"
+    );
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// None-slot paths (lib.rs L137-163)
+// ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn numbering_slot_none_emits_parser_fallback_warning() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![Hwp5DocInfoNumberingSlot {
+            id: 3,
+            numbering: None,
+        }],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert_eq!(
+        hwpx_store.numbering_count(),
+        0,
+        "failed slot must not produce a numbering entry"
+    );
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            Hwp5Warning::ParserFallback { subject, reason }
+                if *subject == "numbering.slot" && reason.contains("slot 3")
+        )),
+        "must emit ParserFallback for failed numbering slot: {warnings:?}"
+    );
+}
+
+#[test]
+fn bullet_slot_none_emits_parser_fallback_warning() {
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![Hwp5DocInfoBulletSlot {
+            id: 5,
+            bullet: None,
+        }],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert_eq!(
+        hwpx_store.bullet_count(),
+        0,
+        "failed bullet slot must not produce an entry"
+    );
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            Hwp5Warning::ParserFallback { subject, reason }
+                if *subject == "bullet.slot" && reason.contains("slot 5")
+        )),
+        "must emit ParserFallback for failed bullet slot: {warnings:?}"
+    );
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Count-mismatch integrity warnings (lib.rs L261-299)
+// ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn numbering_count_mismatch_emits_projection_fallback_warning() {
+    // id_mappings declares 3 but only 1 slot is present.
+    let numbering = Hwp5RawNumberingDef {
+        start: 1,
+        paragraph_heads: vec![Hwp5RawNumberingParaHead {
+            start_number: 1,
+            level: 0,
+            num_format: "DIGIT".into(),
+            text: String::new(),
+            checkable: false,
+        }],
+    };
+
+    let store = Hwp5StyleStore {
+        id_mappings: Some(Hwp5RawIdMappings {
+            bin_data_count: 0,
+            hangul_font_count: 0,
+            english_font_count: 0,
+            hanja_font_count: 0,
+            japanese_font_count: 0,
+            other_font_count: 0,
+            symbol_font_count: 0,
+            user_font_count: 0,
+            border_fill_count: 0,
+            char_shape_count: 0,
+            tab_def_count: 0,
+            numbering_def_count: 3,
+            bullet_def_count: 0,
+            para_shape_count: 0,
+            style_count: 0,
+            memo_shape_count: None,
+            change_tracking_count: None,
+            change_tracking_author_count: None,
+        }),
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![numbering_slot(1, numbering)],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            Hwp5Warning::ProjectionFallback { subject, reason }
+                if *subject == "numbering.count"
+                    && reason.contains("declares 3")
+                    && reason.contains("parsed 1")
+        )),
+        "must warn on numbering count mismatch: {warnings:?}"
+    );
+}
+
+#[test]
+fn bullet_count_mismatch_emits_projection_fallback_warning() {
+    // id_mappings declares 2 but 0 bullet slots are present.
+    let store = Hwp5StyleStore {
+        id_mappings: Some(Hwp5RawIdMappings {
+            bin_data_count: 0,
+            hangul_font_count: 0,
+            english_font_count: 0,
+            hanja_font_count: 0,
+            japanese_font_count: 0,
+            other_font_count: 0,
+            symbol_font_count: 0,
+            user_font_count: 0,
+            border_fill_count: 0,
+            char_shape_count: 0,
+            tab_def_count: 0,
+            numbering_def_count: 0,
+            bullet_def_count: 2,
+            para_shape_count: 0,
+            style_count: 0,
+            memo_shape_count: None,
+            change_tracking_count: None,
+            change_tracking_author_count: None,
+        }),
+        fonts: vec![],
+        char_shapes: vec![],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![], // 0 actual
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (_, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            Hwp5Warning::ProjectionFallback { subject, reason }
+                if *subject == "bullet.count"
+                    && reason.contains("declares 2")
+                    && reason.contains("parsed 0")
+        )),
+        "must warn on bullet count mismatch: {warnings:?}"
+    );
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// shade_color non-null path (style_store_convert.rs L82)
+// ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn hwp5_char_shape_shade_color_non_null_carries_color() {
+    // shade_color != 0xFFFFFFFF sentinel → Some(Color)
+    let mut raw = default_char_shape();
+    raw.shade_color = 0x00_80_40_20; // non-null BGR color
+    let hwpx = hwp5_char_shape_to_hwpx(&raw);
+    assert!(
+        hwpx.shade_color.is_some(),
+        "non-null shade_color must produce Some(Color)"
+    );
+}
+
+#[test]
+fn hwp5_char_shape_shade_color_null_sentinel_maps_to_none() {
+    let mut raw = default_char_shape();
+    raw.shade_color = 0xFFFF_FFFF; // sentinel = "no shade"
+    let hwpx = hwp5_char_shape_to_hwpx(&raw);
+    assert!(
+        hwpx.shade_color.is_none(),
+        "sentinel 0xFFFFFFFF must map to None"
+    );
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// underline_shape variants (style_store_convert.rs L95-109)
+// Bit layout: underline_type = bits 2-3 ((property >> 2) & 0b11), value 1 = Bottom
+//             underline_shape_raw = bits 4-7 ((property >> 4) & 0b1111)
+// ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn hwp5_char_shape_underline_shape_variants_all_map_correctly() {
+    use hwpforge_foundation::UnderlineShape;
+
+    // Bottom underline is active when bits 2-3 = 0b01 → (1 << 2)
+    let underline_active = 1u32 << 2;
+
+    let cases: &[(u32, UnderlineShape)] = &[
+        (0 << 4, UnderlineShape::Solid),
+        (1 << 4, UnderlineShape::Dash),
+        (2 << 4, UnderlineShape::Dot),
+        (3 << 4, UnderlineShape::DashDot),
+        (4 << 4, UnderlineShape::DashDotDot),
+        (5 << 4, UnderlineShape::LongDash),
+        (6 << 4, UnderlineShape::Circle),
+        (7 << 4, UnderlineShape::DoubleSlim),
+        (8 << 4, UnderlineShape::SlimThick),
+        (9 << 4, UnderlineShape::ThickSlim),
+        (10 << 4, UnderlineShape::ThickSlimThick),
+        (11 << 4, UnderlineShape::Wave),
+        (12 << 4, UnderlineShape::Solid), // fallback: raw 12 → Solid
+    ];
+
+    for &(shape_bits, expected) in cases {
+        let mut raw = default_char_shape();
+        raw.property = underline_active | shape_bits;
+        let hwpx = hwp5_char_shape_to_hwpx(&raw);
+        assert_eq!(
+            hwpx.underline_shape, expected,
+            "shape_bits=0x{shape_bits:04X}: expected {expected:?}"
+        );
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// outline_kind warning (style_store_convert.rs L285-291)
+// outline_kind_raw = bits 8-10 ((property >> 8) & 0b111)
+// ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn hwp5_char_shape_warns_on_outline_kind_when_nonzero() {
+    // Non-zero outline kind collapses to Solid and emits a ProjectionFallback.
+    // We exercise the warning path by calling through the full store conversion.
+    let mut raw = default_char_shape();
+    raw.property = 3u32 << 8; // outline_kind_raw = 3 (non-zero)
+
+    let store = Hwp5StyleStore {
+        id_mappings: None,
+        fonts: vec![],
+        char_shapes: vec![raw],
+        para_shapes: vec![],
+        numberings: vec![],
+        bullets: vec![],
+        tab_defs: vec![],
+        styles: vec![],
+        border_fills: vec![],
+    };
+
+    let (hwpx_store, warnings) = crate::hwp5_style_store_to_hwpx(&store);
+    // The char shape must be produced (store is non-empty)
+    assert!(hwpx_store.char_shape(CharShapeIndex::new(0)).is_ok());
+    // A ProjectionFallback must be emitted for the outline kind
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            Hwp5Warning::ProjectionFallback { subject, .. }
+                if *subject == "style.char_shape.outline_kind"
+        )),
+        "non-zero outline_kind must emit ProjectionFallback: {warnings:?}"
+    );
+}

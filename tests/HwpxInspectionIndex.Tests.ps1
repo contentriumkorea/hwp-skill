@@ -65,6 +65,13 @@ function Get-IndexLegacyInspection([string]$Path) {
 }
 
 Describe 'Inspection-scoped element ordinals preserve canonical addresses' {
+    It 'reads special spaces in order in indexed paragraphs and runs' {
+        $path=Join-Path $TestDrive 'special-spaces.hwpx'
+        $xml='<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"><hp:p id="0" paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0"><hp:t>A<hp:nbSpace/>B<hp:fwSpace/>C<hp:hypen/>D</hp:t></hp:run></hp:p></hs:sec>'
+        New-IndexFixture $path $xml;$actual=Get-HwpxPackageInspection -LiteralPath $path
+        $actual.Data.Paragraphs[0].text | Should Be 'A B C-D'
+        $actual.Data.Paragraphs[0].charShapeRuns[0].text | Should Be 'A B C-D'
+    }
     It 'distinguishes identical sibling nodes by reference and ignores non-element siblings' {
         # Catches ID/XML-string keyed maps and indexes that count comments/text.
         & (Get-Module HwpInspect) {
