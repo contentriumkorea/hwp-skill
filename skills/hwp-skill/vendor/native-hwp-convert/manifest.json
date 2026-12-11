@@ -1,22 +1,22 @@
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "engine": "HwpForge Rust 0.16.11",
   "sourceCommit": "65889e8d835d229b38e2922a7fc35081fdcee49c",
   "artifacts": [
     {
       "platform": "windows-x64",
       "file": "windows-x64/contentrium-hwp-convert.exe",
-      "sha256": "38438e9e950fd7c4b42272abe5059cdf25073d474a2b8c76baee9f1b3e7a55b6"
+      "sha256": "18b32643da815b354012393db1b58aa765665d8046d05ae3a18ec04bb27c3433"
     },
     {
       "platform": "macos-arm64",
       "file": "macos-arm64/contentrium-hwp-convert",
-      "sha256": "8e47cc67f40cea984e0add41f45203f929470b1d47f64bc23cde8b4734cfdc84"
+      "sha256": "254e9e844ca7dc6094b14ad4606e6fee08fc5077fce8586c5f5d2d3d42900825"
     },
     {
       "platform": "macos-x64",
       "file": "macos-x64/contentrium-hwp-convert",
-      "sha256": "27dc4909e6162f1d0e63745967631cb4805daa7bd39fb0d46fc021baefe98b16"
+      "sha256": "356e8ea0f321d0e78efe5f85c7ef03f60717e76a13cbcce82b63866edb76edf1"
     }
   ]
 }
