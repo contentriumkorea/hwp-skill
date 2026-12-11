@@ -11,12 +11,12 @@
     {
       "platform": "macos-arm64",
       "file": "macos-arm64/contentrium-hwp-convert",
-      "sha256": "d0b37ad21955534e322e3330fef589e7d89fd162bd5e36cba78a5234c70592a5"
+      "sha256": "5705a0f02b3fb5925e3ce030de7ecb77c69a31d6cbf27242c714fd8c7e18e888"
     },
     {
       "platform": "macos-x64",
       "file": "macos-x64/contentrium-hwp-convert",
-      "sha256": "7f270a33dc8cb0cada3a76b91c614db0f94179216a0d55b286b9ddeda41479f0"
+      "sha256": "7f869a1d5a4811ba7c14db82500360de846d66dd5fb9fb861645ffd9dc1c2539"
     }
   ]
 }

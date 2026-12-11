@@ -28,7 +28,7 @@
 
 여러 에이전트에 설치하려면 Node.js와 npm이 필요합니다. 문서 작업에는 Windows PowerShell 5.1 또는 PowerShell 7.2 이상이 필요합니다.
 HWP→HWPX 입력 변환은 Windows x64와 macOS Intel/Apple Silicon에서 동봉 Rust 엔진을 사용합니다. Linux 입력 변환과 저장 배치 PDF 직접 출력에는 64비트 CPython 3.9 이상이 필요합니다.
-2.11.0은 Windows x64와 Mac Intel·Apple Silicon용 Rust HWP 입력 변환기를 동봉합니다. 원본 보존 검사에 실패하거나 미검증 기능이 있는 문서는 안전하게 차단합니다. [HWPX→PDF 변환](skills/hwp-skill/references/pdf-conversion.md)도 포함하며, 한컴 동일 조판을 보증하지 않습니다.
+2.11.1은 HWP 변환 시 표 뒤 문단 끝의 글꼴을 보존하고 공백만 있는 HWPX 글자 구간을 정확히 읽습니다. Windows x64와 Mac Intel·Apple Silicon용 Rust 입력 변환기를 동봉하며, 미검증 문서는 안전하게 차단합니다. [HWPX→PDF 변환](skills/hwp-skill/references/pdf-conversion.md)도 포함하며, 한컴 동일 조판을 보증하지 않습니다.
 
 ```sh
 npx skills@latest add contentriumkorea/hwp-skill --skill hwp-skill --global --agent '*' --copy --yes
