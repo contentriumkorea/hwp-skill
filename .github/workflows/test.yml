@@ -4,6 +4,15 @@ on:
     branches: [main, feat/reliability-portability-upgrade, feat/rust-hwp-converter-verify]
   pull_request:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Run full tests or only native worker builds and integration tests
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - native
 permissions:
   contents: read
 jobs:
@@ -61,6 +70,7 @@ jobs:
     # Let the portable macOS job finish before requesting the native runners.
     # This avoids competing for scarce macOS capacity within the same run.
     needs: test
+    if: ${{ always() && (needs.test.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.suite == 'native')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -154,6 +164,7 @@ jobs:
           retention-days: 7
   rust-worker:
     name: Rust converter (${{ matrix.os }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.suite != 'native' }}
     strategy:
       fail-fast: false
       matrix:
@@ -179,6 +190,7 @@ jobs:
           cargo test --locked --manifest-path tools/hwp-convert-rust/Cargo.toml --test worker_portable --test picture_wire --test formula_header --bin contentrium-hwp-convert
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   test:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.suite != 'native' }}
     strategy:
       fail-fast: false
       matrix:
