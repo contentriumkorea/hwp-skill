@@ -2,6 +2,12 @@ name: Versioned skill package
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release (for example v2.12.2)
+        required: true
+        type: string
 permissions:
   contents: write
 jobs:
@@ -11,7 +17,15 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Validate requested tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag.' }
+          "RELEASE_TAG=$env:RELEASE_TAG" >> $env:GITHUB_ENV
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -20,7 +34,7 @@ jobs:
       - name: Check version and run tests
         run: |
           $version=(Get-Content skills/hwp-skill/version.json -Raw | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag and packaged version differ.' }
+          if ($env:RELEASE_TAG -cne "v$version") { throw 'Tag and packaged version differ.' }
           python -X utf8 -m unittest discover -s tests -p test_model_catalog.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Set-PSRepository PSGallery -InstallationPolicy Trusted
@@ -34,4 +48,4 @@ jobs:
       - name: Publish versioned ZIP and checksum
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME dist/hwp-skill.zip dist/SHA256SUMS --verify-tag --title "HWP Skill $env:GITHUB_REF_NAME" --notes-file CHANGELOG.md
+        run: gh release create $env:RELEASE_TAG dist/hwp-skill.zip dist/SHA256SUMS --verify-tag --title "HWP Skill $env:RELEASE_TAG" --notes-file CHANGELOG.md

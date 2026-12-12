@@ -45,7 +45,8 @@ HWP 구역 정의에 직접 연결된 `CTRL_DATA`는 공개 HWP/HWPX 쌍에서 �
 확인되지 않았으므로 한컴 화면이나 재저장 동작까지 검증된 것으로 간주하지 않는다.
 
 Windows x64, macOS x64/Apple Silicon을 각각 해당 OS에서 Rust 1.92 이상으로 빌드하도록
-작성했다. 아래 명령은 빌드 결과를 지정한 새 폴더에만 만든다. Mac 실행 검증은 아직 필요하다.
+작성했다. 0.4.0 워커는 GitHub Actions의 macOS Intel과 Apple Silicon 러너에서 각각
+빌드하고 스킬 연동 변환을 검증했다. 아래 명령은 빌드 결과를 지정한 새 폴더에만 만든다.
 
 ```powershell
 New-Item -ItemType Directory -Force ./dist | Out-Null
