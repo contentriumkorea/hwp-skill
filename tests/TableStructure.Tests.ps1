@@ -578,3 +578,40 @@ Describe 'HWPX 표 구조 복원' {
         $table.Grid[1][2].MergedInto.RowAddress | Should Be 1
     }
 }
+
+Describe 'HWP master lists follow their owning section, not the header list size' {
+    It 'preserves a signed grid, distinguishes EVEN and ODD slots, and ignores footer lists' {
+        $bytes=[Collections.Generic.List[byte]]::new()
+        $def=[byte[]]::new(47)
+        [Text.Encoding]::ASCII.GetBytes('dces').CopyTo($def,0)
+        $def[7]=192
+        $def[6]=64
+        [BitConverter]::GetBytes([int16]2300).CopyTo($def,10)
+        [BitConverter]::GetBytes([int16]1500).CopyTo($def,12)
+        $def[30]=1
+        $list=[byte[]]::new(34)
+        $list[0]=1
+        $bytes.AddRange((New-TestHwpRecord 66 0 ([byte[]]::new(24))))
+        $bytes.AddRange((New-TestHwpRecord 71 1 $def))
+        foreach($n in 1,2){
+            $bytes.AddRange((New-TestHwpRecord 72 2 $list))
+            $bytes.AddRange((New-TestHwpRecord 66 2 ([byte[]]::new(24))))
+        }
+        $bytes.AddRange((New-TestHwpRecord 71 1 ([Text.Encoding]::ASCII.GetBytes('toof'))))
+        $bytes.AddRange((New-TestHwpRecord 72 2 $list))
+        $bytes.AddRange((New-TestHwpRecord 66 2 ([byte[]]::new(24))))
+        $bytes.AddRange((New-TestHwpRecord 72 1 $list))
+        $bytes.AddRange((New-TestHwpRecord 66 1 ([byte[]]::new(24))))
+        $s=& $script:portableModuleInfo {
+            param($bytes)
+            Get-HwpPortableSectionData -Bytes $bytes -SectionName Section0 -Controls ([Collections.Generic.List[object]]::new())
+        } $bytes.ToArray()
+        $s.Grid[0].lineGrid | Should Be 2300
+        $s.Grid[0].charGrid | Should Be 1500
+        $s.Grid[0].wonggojiFormat | Should Be $true
+        $s.MasterPageCount | Should Be 3
+        ($s.MasterPages.type -join ',') | Should Be 'EVEN,ODD,OPTIONAL_PAGE'
+        ($s.MasterPages.paragraphStartIndex -join ',') | Should Be '1,2,4'
+        ($s.MasterPages.paragraphCount -join ',') | Should Be '1,1,1'
+    }
+}

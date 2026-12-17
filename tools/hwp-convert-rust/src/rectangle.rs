@@ -147,6 +147,35 @@ fn matrix_text(c: &[u8], ow: u32, oh: u32, w: u32, h: u32) -> Result<String, Str
 }
 
 fn shape(header: &[u8], c: &[u8], corners: &[u8], nested: &[Record<'_>]) -> Result<String, String> {
+    render_shape(header, c, corners, nested, false)
+}
+
+pub(crate) fn manuscript_frame(header: &[u8], c: &[u8], corners: &[u8]) -> Result<String, String> {
+    if header.len() != 48
+        || !header.starts_with(b" osg")
+        || u(header, 4) != 0x146a4210
+        || c.len() != 239
+        || u(c, 36) != 0x10000
+        || u(c, 204) != 0xd1000041
+        || c[209..233] != [0; 24]
+        || word(c, 237) != 0
+        || corners.len() != 33
+        || corners[0] > 50
+        || u(c, 196) > 0x00ff_ffff
+        || u(c, 12) != 0
+    {
+        return Err("Unverified manuscript frame".into());
+    }
+    render_shape(header, c, corners, &[], true)
+}
+
+fn render_shape(
+    header: &[u8],
+    c: &[u8],
+    corners: &[u8],
+    nested: &[Record<'_>],
+    frame: bool,
+) -> Result<String, String> {
     if !matches!(header.len(), 48 | 60)
         || header[28..36] != [0; 8]
         || u(header, 40) != 0
@@ -156,11 +185,11 @@ fn shape(header: &[u8], c: &[u8], corners: &[u8], nested: &[Record<'_>]) -> Resu
         || u(c, 16) != 65536
         || word(c, 40) != 0
         || word(c, 50) != 1
-        || u(c, 196) != 0
+        || (!frame && u(c, 196) != 0)
         || u(c, 200) != 33
         || c[208] != 0
         || corners.len() != 33
-        || corners[0] != 0
+        || (!frame && corners[0] != 0)
     {
         return Err("Unsupported rectangle encoding or stroke".into());
     }
@@ -172,8 +201,8 @@ fn shape(header: &[u8], c: &[u8], corners: &[u8], nested: &[Record<'_>]) -> Resu
         u(header, 8) as i32,
     );
     if [w, h, ow, oh].iter().any(|v| !(1..=1_000_000).contains(v))
-        || u(c, 28) != w
-        || u(c, 32) != h
+        || u(c, 28) != w - u32::from(frame)
+        || u(c, 32) != h - u32::from(frame)
         || u(c, 42) != w / 2
         || u(c, 46) != h / 2
         || id == 0
@@ -193,7 +222,9 @@ fn shape(header: &[u8], c: &[u8], corners: &[u8], nested: &[Record<'_>]) -> Resu
     let inner = contents(nested, w)?;
     let flags = u(c, 36);
     let has_text = !inner.is_empty();
-    let (inst, fill, shadow, alpha) = if c.len() == 252
+    let (inst, fill, shadow, alpha) = if frame {
+        (u(c, 233), "", "#000000", 0)
+    } else if c.len() == 252
         && u(c, 204) == 0xd1000041
         && c[209..246]
             == [
@@ -225,6 +256,7 @@ fn shape(header: &[u8], c: &[u8], corners: &[u8], nested: &[Record<'_>]) -> Resu
         return Err("Invalid rectangle instance ID".into());
     }
     let (inline, wrap, vref, href, overlap) = match u(header, 4) {
+        0x146a4210 if frame => (0, "IN_FRONT_OF_TEXT", "PARA", "COLUMN", 1),
         0x046a4000 if c.len() == 252 => (0, "IN_FRONT_OF_TEXT", "PAPER", "PAPER", 1),
         0x040a4110 if c.len() == 252 && has_text => (0, "SQUARE", "PARA", "PAGE", 1),
         0x146a0311 | 0x046a0311 if c.len() == 239 && x == 0 && y == 0 => {
@@ -240,15 +272,24 @@ fn shape(header: &[u8], c: &[u8], corners: &[u8], nested: &[Record<'_>]) -> Resu
         ),
         _ => return Err("Invalid rectangle description".into()),
     };
-    let tail = if c.len() == 239 { "SPEAR" } else { "NORMAL" };
-    let (cw, ch) = (if ow == w { 0 } else { w }, if oh == h { 0 } else { h });
+    let tail = if c.len() == 239 && !frame {
+        "SPEAR"
+    } else {
+        "NORMAL"
+    };
+    let ratio = corners[0];
+    let color = format!("#{:02X}{:02X}{:02X}", c[196], c[197], c[198]);
+    let (cw, ch) = (
+        if ow == u(c, 28) { 0 } else { u(c, 28) },
+        if oh == u(c, 32) { 0 } else { u(c, 32) },
+    );
     let (cx, cy, rotate) = (w / 2, h / 2, (flags >> 19) & 1);
     let matrix = matrix_text(c, ow, oh, w, h)?;
     let mut xml = format!(
-        r#"<hp:rect id="{id}" zOrder="{z}" numberingType="PICTURE" textWrap="{wrap}" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="{inst}" ratio="0">"#
+        r#"<hp:rect id="{id}" zOrder="{z}" numberingType="PICTURE" textWrap="{wrap}" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="{inst}" ratio="{ratio}">"#
     );
     write!(xml,r#"<hp:offset x="0" y="{oy}"/><hp:orgSz width="{ow}" height="{oh}"/><hp:curSz width="{cw}" height="{ch}"/><hp:flip horizontal="0" vertical="0"/><hp:rotationInfo angle="0" centerX="{cx}" centerY="{cy}" rotateimage="{rotate}"/>{matrix}"#).unwrap();
-    write!(xml,r##"<hp:lineShape color="#000000" width="33" style="SOLID" endCap="FLAT" headStyle="NORMAL" tailStyle="{tail}" headfill="1" tailfill="1" headSz="MEDIUM_MEDIUM" tailSz="MEDIUM_MEDIUM" outlineStyle="NORMAL" alpha="0"/>{fill}<hp:shadow type="NONE" color="{shadow}" offsetX="0" offsetY="0" alpha="{alpha}"/>{inner}"##).unwrap();
+    write!(xml,r##"<hp:lineShape color="{color}" width="33" style="SOLID" endCap="FLAT" headStyle="NORMAL" tailStyle="{tail}" headfill="1" tailfill="1" headSz="MEDIUM_MEDIUM" tailSz="MEDIUM_MEDIUM" outlineStyle="NORMAL" alpha="0"/>{fill}<hp:shadow type="NONE" color="{shadow}" offsetX="0" offsetY="0" alpha="{alpha}"/>{inner}"##).unwrap();
     write!(xml,r#"<hc:pt0 x="0" y="0"/><hc:pt1 x="{ow}" y="0"/><hc:pt2 x="{ow}" y="{oh}"/><hc:pt3 x="0" y="{oh}"/><hp:sz width="{w}" widthRelTo="ABSOLUTE" height="{h}" heightRelTo="ABSOLUTE" protect="0"/>"#).unwrap();
     write!(xml,r#"<hp:pos treatAsChar="{inline}" affectLSpacing="0" flowWithText="0" allowOverlap="{overlap}" holdAnchorAndSO="0" vertRelTo="{vref}" horzRelTo="{href}" vertAlign="TOP" horzAlign="LEFT" vertOffset="{y}" horzOffset="{x}"/><hp:outMargin left="0" right="0" top="0" bottom="0"/>{description}</hp:rect>"#).unwrap();
     Ok(xml)

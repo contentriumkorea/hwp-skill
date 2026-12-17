@@ -639,6 +639,7 @@ function Export-HwpxPreview {
 *{box-sizing:border-box}body{margin:0;background:#e5e7eb;color:#111;font:10pt sans-serif}.notice{margin:12px;padding:12px;background:#fff5ce;font:12px sans-serif}.section{background:white;margin:18px auto;box-shadow:0 1px 6px #999}.section+.section{break-before:page}.paragraph{white-space:pre-wrap;overflow-wrap:anywhere;min-height:1em;margin:0;line-height:1.6}.run{display:inline}table{border-collapse:collapse;table-layout:fixed;max-width:100%;white-space:normal;text-indent:0}td{border:.12mm solid #666;overflow-wrap:anywhere}td .paragraph{min-height:1em}img{max-width:100%;object-fit:contain;vertical-align:middle}.unsupported{color:#873d00;background:#fff5ce} @media print{body{background:white}.notice{display:none}.section{margin:0!important;padding:0!important;min-height:0!important;width:auto!important;box-shadow:none}}
 '@)
         $body = [Text.StringBuilder]::new()
+        if ($inspection.Data.MasterPages.Count -gt 0) { Add-PreviewWarning $context 'Master pages and manuscript grids are not reproduced.' }
         foreach ($section in $inspection.Data.Sections) {
             $xml = Read-PreviewXml ($archive.GetEntry($section.Name))
             $pages = @($section.PageDefinitions)

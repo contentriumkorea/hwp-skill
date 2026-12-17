@@ -2,6 +2,7 @@ Set-StrictMode -Version Latest
 Import-Module (Join-Path $PSScriptRoot 'HwpCommon.psm1')
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+. (Join-Path $PSScriptRoot 'HwpMasterPages.ps1')
 
 # Bounded, local-only sidecar. No generator, COM, GUI or extraction dependency.
 # Limits: 512 MiB input, 4096 entries, 64 MiB/entry, 256 MiB expanded total,
@@ -158,7 +159,16 @@ function Read-ScopedPackage {
             $header.DocumentElement.GetAttribute('secCnt') -cne [string]$sections.Count) {
             throw 'Header section count, section parts and spine must agree.'
         }
-        return @{ Parts=$parts; Xml=$xmlParts; Order=$order; Sections=$sections }
+        $masters = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+        for ($i=0; $i -lt $sections.Count; $i++) {
+            $null=Get-HwpxMasterReferences $xmlParts[$sections[$i]] $items $masters $i
+        }
+        Assert-HwpxMasterPaths $items $masters
+        foreach ($owner in $masters.Values) {
+            if (!$xmlParts.ContainsKey($owner.Part)) { throw 'Missing master page part.' }
+            Assert-HwpxMasterDocument $xmlParts[$owner.Part] $owner
+        }
+        return @{ Parts=$parts; Xml=$xmlParts; Order=$order; Sections=$sections; MasterParts=$masters }
     } finally { $zip.Dispose() }
 }
 
@@ -1031,7 +1041,13 @@ function Resolve-ScopedAddress {
     if ($address['version'] -isnot [string] -or $address['version'] -cne '1.0') { throw 'Unsupported address.version.' }
     if ($address['sourceSha256'] -isnot [string] -or $address['sourceSha256'] -notmatch '^[a-fA-F0-9]{64}$' -or
         $address['sourceSha256'] -ine $Package.SourceSha256) { throw 'address.sourceSha256 does not match the inspected original.' }
-    if ($address['part'] -isnot [string] -or -not $Package.Sections.Contains($address['part'])) { throw 'address.part is not a package section.' }
+    if ($address['part'] -isnot [string]) { throw 'address.part is not a package section.' }
+    if (!$Package.Sections.Contains($address['part'])) {
+        $owner=$Package.MasterParts[$address['part']]
+        if (!$TextOnly -or $Kind -cne 'run' -or $null -eq $owner -or $owner.Part -cne $address['part'] -or $owner.Sections.Count -ne 1) {
+            throw 'address.part is not a package section. Only literal text in an unshared master page can be edited.'
+        }
+    }
     if ($address['kind'] -isnot [string] -or $address['kind'] -cne $Kind) { throw "address.kind must be $Kind for this operation." }
     $path = $address['path']
     if ($path -isnot [Collections.IList] -or $path.Count -lt 1 -or $path.Count -gt 64) { throw 'address.path must contain 1 to 64 element-child indexes.' }
@@ -1269,6 +1285,11 @@ function Get-ScopedSteps {
             if ($nodes.Count -ne 1) { throw "$location requires exactly one direct section pagePr." }
             $target = $nodes[0]
             $replacement = New-ScopedPageReplacement $target $op $location
+            if ($replacement.OuterXml -cne $target.OuterXml -and
+                $target.ParentNode.SelectSingleNode("hp:masterPage",$ns) -and
+                $target.ParentNode.SelectSingleNode("hp:grid[@wonggojiFormat='1' or @wonggojiFormat='true']",$ns)) {
+                throw 'Changing the paper or margins could misalign the manuscript master grid.'
+            }
             $value = ''
         } elseif ($type -cin @('merge-cells','split-cell','insert-table-row','insert-table-column','delete-table-row','delete-table-column','set-table-format','calculate-table','sort-table-rows')) {
             if ($addressed) { $target = $addressTarget }

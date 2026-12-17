@@ -350,6 +350,13 @@ function Get-HwpPortableSectionData {
     $pageDefinitions = [Collections.Generic.List[object]]::new()
     $sectionTables = [Collections.Generic.List[object]]::new()
     $tableStack = [Collections.Generic.List[object]]::new()
+    $grids=[Collections.Generic.List[object]]::new()
+    $masters=[Collections.Generic.List[object]]::new()
+    $masterTypes=[Collections.Generic.Queue[string]]::new()
+    $master=$null
+    $inSectionDefinition=$false
+    $declaredMasters=0
+    $optionalCount=0
     $activeLayoutParagraph = $null
     $storedPageFirstLineCount = 0
     $tableCellCount = 0
@@ -383,6 +390,57 @@ function Get-HwpPortableSectionData {
         $payload = [byte[]]::new([int]$size)
         if ($size -gt 0) {
             [Array]::Copy($Bytes, $offset, $payload, 0, [int]$size)
+        }
+
+        # A 34-byte list header also occurs under headers/footers. Only the
+        # section definition owns the three ordered master slots. Optional
+        # masters have a separate count and live at the section's end.
+        if ($null -ne $master -and ($level -lt $master.recordLevel -or
+            ($level -eq $master.recordLevel -and $tagId -ne 0x42))) { $master=$null }
+        if ($inSectionDefinition -and $level -le 1) { $inSectionDefinition=$false }
+        if ($tagId -eq 0x47 -and $level -eq 1 -and $size -ge 14 -and
+            [Text.Encoding]::ASCII.GetString($payload,0,4) -ceq 'dces') {
+            $inSectionDefinition=$true
+            [long]$flags=[BitConverter]::ToUInt32($payload,4)
+            $grids.Add([pscustomobject]@{
+                lineGrid = [BitConverter]::ToInt16($payload,10)
+                charGrid = [BitConverter]::ToInt16($payload,12)
+                wonggojiFormat = ($flags -band 0x400000) -ne 0
+            })
+            $types=@('BOTH','EVEN','ODD')
+            $masterTypes.Clear()
+            for ($slot=0;$slot -lt 3;$slot++) {
+                if ($flags -band ([long]1 -shl (29+$slot))) { $masterTypes.Enqueue($types[$slot]) }
+            }
+            $optionalCount=if ($size -ge 34) { [BitConverter]::ToUInt16($payload,30) } else { 0 }
+            $declaredMasters += $masterTypes.Count + $optionalCount
+        }
+        if ($tagId -eq 0x48 -and $size -eq 34) {
+            $masterType=$null
+            if ($inSectionDefinition -and $level -eq 2 -and $masterTypes.Count -gt 0) {
+                $masterType=$masterTypes.Dequeue()
+            } elseif ($level -eq 1 -and $optionalCount -gt 0) {
+                $masterType='OPTIONAL_PAGE'
+                $optionalCount--
+            }
+            if ($masterType) {
+                $master=[pscustomobject][ordered]@{
+                    type=$masterType
+                    recordLevel=$level
+                    textWidth=[BitConverter]::ToUInt32($payload,8)
+                    textHeight=[BitConverter]::ToUInt32($payload,12)
+                    declaredParagraphCount=[BitConverter]::ToUInt32($payload,0)
+                    paragraphStartIndex=$layoutParagraphs.Count + [int]($null -ne $activeLayoutParagraph)
+                    paragraphCount=0
+                    tableStartIndex=$Tables.Count + $sectionTables.Count
+                    tableCount=0
+                }
+                $masters.Add($master)
+            }
+        }
+        if ($null -ne $master) {
+            if ($tagId -eq 0x42) { $master.paragraphCount++ }
+            if ($tagId -eq 0x4D) { $master.tableCount++ }
         }
 
         while ($tableStack.Count -gt 0 -and $level -lt $tableStack[$tableStack.Count - 1].RecordLevel) {
@@ -523,7 +581,13 @@ function Get-HwpPortableSectionData {
         $Tables.Add($tableContext.FinalTable)
     }
 
+    if ($declaredMasters -ne $masters.Count) {
+        $StructureWarnings.Add("$SectionName 바탕쪽 선언 수와 확인한 목록 수가 다릅니다.")
+    }
     [pscustomobject]@{
+        MasterPages = @($masters)
+        MasterPageCount = $declaredMasters
+        Grid = @($grids)
         Paragraphs = @($paragraphs)
         LayoutParagraphs = @($layoutParagraphs)
         PageDefinitions = @($pageDefinitions)
@@ -864,7 +928,13 @@ function Get-HwpPortableInspection {
                 $layoutParagraph.index = $layoutParagraphs.Count
                 $layoutParagraphs.Add($layoutParagraph)
             }
+            foreach ($master in $section.MasterPages) {
+                $master.paragraphStartIndex+=$paragraphStartIndex
+            }
             $sections.Add([pscustomobject][ordered]@{
+                masterPages = @($section.MasterPages)
+                masterPageCount = $section.MasterPageCount
+                grid = @($section.Grid)
                 index = $sections.Count
                 name = [string]$element.Name
                 paragraphStartIndex = $paragraphStartIndex
@@ -893,6 +963,9 @@ function Get-HwpPortableInspection {
             '글꼴·글자 모양·문단 모양·테두리/배경·저장된 줄 좌표·용지 설정과 표 구조를 읽었습니다.',
             '줄 배치와 페이지 수는 HWP에 저장된 레이아웃 캐시 기준이며, 설치 글꼴 대체까지 반영한 최종 픽셀 렌더링은 별도 렌더러로 확인해야 합니다.'
         )
+        if (@($sections | Where-Object { $_.masterPageCount -gt 0 }).Count) {
+            $warnings += '바탕쪽 범위는 sections[].masterPages의 전체 문단·표 목록 기준입니다. HWP의 본문 스트림 목록에는 바탕쪽 내용도 포함됩니다.'
+        }
         $warnings += @($structureWarnings)
         $warnings += @($binaryAssets.Warnings)
         $trackedChanges = ($properties -band 0x4000) -ne 0 -or $docInfo.revisionRecordCount -gt 0

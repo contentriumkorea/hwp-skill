@@ -108,7 +108,17 @@ function Assert-HwpColumnConversionForAudit {
                 if($entries.Count -ne 1 -or $entries[0].Length -gt 128MB){throw 'Missing, duplicated or oversized HWPX section.'}
                 $stream=$entries[0].Open();try{$settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit;$settings.XmlResolver=$null;$settings.MaxCharactersInDocument=128MB;$reader=[Xml.XmlReader]::Create($stream,$settings);try{$target=[Xml.XmlDocument]::new();$target.XmlResolver=$null;$target.Load($reader)}finally{$reader.Dispose()}}finally{$stream.Dispose()}
                 $bytes=$compound.ReadStream('BodyText',$section.name,134217728);if($Source.Compressed){$bytes=[Contentrium.HwpSkill.CompoundFileReader]::ExpandDeflate($bytes,536870912)}
-                $expected=Get-HwpColumnDefinitionsForAudit @(Get-HwpPortableRecords $bytes)
+                $records=@(Get-HwpPortableRecords $bytes)
+                if ($section.PSObject.Properties['masterPageCount'] -and $section.masterPageCount -eq 1 -and
+                    $section.masterPages.Count -eq 1 -and $section.masterPages[0].type -ceq 'BOTH') {
+                    # The manuscript list comes between the outer column marker and its control.
+                    if ($records.Count -lt 19 -or $records[11].tagId -ne 0x48 -or
+                        $records[11].level -ne 2 -or $records[-1].tagId -ne 0x47 -or $records[-1].level -ne 1) {
+                        throw 'Unsupported manuscript column control.'
+                    }
+                    $records=@($records[0..10]) + @($records[-1])
+                }
+                $expected=Get-HwpColumnDefinitionsForAudit $records
                 Assert-HwpColumnNodesForAudit $target $expected
                 $verified[[string]$section.name]=$true
             };return $verified}finally{$compound.Dispose()}

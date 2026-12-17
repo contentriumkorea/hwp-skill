@@ -1,7 +1,7 @@
 # Independent pre-promotion check. A rectangle is an editable object, not
-# a picture asset. Each supported section has a single top-level rectangle.
+# a picture asset. One rectangle in the body or a manuscript master.
 function Assert-HwpRectangles {
-    param([object[]]$Records,[Xml.XmlDocument]$Target)
+    param([object[]]$Records,[Xml.XmlDocument]$Target,[switch]$Manuscript)
     $ns=[Xml.XmlNamespaceManager]::new($Target.NameTable)
     $ns.AddNamespace('hp','http://www.hancom.co.kr/hwpml/2011/paragraph')
     $ns.AddNamespace('hc','http://www.hancom.co.kr/hwpml/2011/core')
@@ -10,7 +10,9 @@ function Assert-HwpRectangles {
     if($ends.Count -ne $nodes.Count -or $nodes.Count -gt 1){throw 'Rectangle count differs.'}
     if(!$nodes.Count){return 0}
     $r=$nodes[0]
-    if($Target.SelectNodes('//hp:pic|//hp:line|//hp:tbl|//hp:ellipse|//hp:container|//hp:polygon|//hp:arc|//hp:curve|//hp:equation|//hp:textart',$ns).Count){
+    $level=if($Manuscript){3}else{1}
+    if($Target.SelectNodes('//hp:pic|//hp:line|//hp:ellipse|//hp:container|//hp:polygon|//hp:arc|//hp:curve|//hp:equation|//hp:textart',$ns).Count -or
+       $Target.SelectNodes('//hp:tbl',$ns).Count -ne [int]$Manuscript.IsPresent){
         throw 'Unexpected object in rectangle section.'
     }
     $paragraphs=$Target.SelectNodes('//hp:p',$ns)
@@ -19,20 +21,27 @@ function Assert-HwpRectangles {
         $record=$Records[$i]
         if($record.tagId -eq 0x42){$p++}
         if($record.tagId -eq 0x4f){$last=$i}
-        if($record.tagId -eq 0x43 -and $record.level -eq 1 -and $start -lt 0){$anchorText=$record.payload}
-        if($record.tagId -eq 0x44 -and $record.level -eq 1 -and $start -lt 0){$font=$record.payload}
+        if($record.tagId -eq 0x43 -and $record.level -eq $level -and $start -lt 0){$anchorText=$record.payload}
+        if($record.tagId -eq 0x44 -and $record.level -eq $level -and $start -lt 0){$font=$record.payload}
         if($record.tagId -ne 0x47 -or $record.payload.Length -lt 4 -or [Text.Encoding]::ASCII.GetString($record.payload,0,4) -cne ' osg'){continue}
-        if($start -ge 0 -or $record.level -ne 1){throw 'Rectangle anchor is nested or duplicated.'}
-        $owner=$p;$start=$i
+        if($start -ge 0 -or $record.level -ne $level){throw 'Rectangle anchor is nested or duplicated.'}
+        $owner=if($Manuscript){1}else{$p};$start=$i
     }
     if($owner -lt 0 -or $last -lt $start+2 -or $p+1 -ne $paragraphs.Count -or
-       $Records[$start+1].tagId -ne 0x4c -or $Records[$start+1].level -ne 2 -or $ends[0].level -ne 3 -or
+       $Records[$start+1].tagId -ne 0x4c -or $Records[$start+1].level -ne ($level+1) -or $ends[0].level -ne ($level+2) -or
        ![object]::ReferenceEquals($r.SelectSingleNode('parent::hp:run/parent::hp:p',$ns),$paragraphs[$owner]) -or
        !$font -or $font.Length -ne 8 -or [BitConverter]::ToUInt32($font,0) -ne 0 -or
        $r.ParentNode.GetAttribute('charPrIDRef') -cne [string][BitConverter]::ToUInt32($font,4)){
         throw 'Invalid rectangle paragraph or style.'
     }
     $at=0
+    if($Manuscript){
+        if ($anchorText.Length -ne 34 -or [BitConverter]::ToString($anchorText,0,16) -cne '0B-00-20-6C-62-74-00-00-00-00-00-00-00-00-0B-00' -or
+            $null -eq $r.SelectSingleNode('parent::hp:run/preceding-sibling::hp:run[1]/hp:tbl',$ns)) {
+            throw 'The manuscript frame must immediately follow the master table.'
+        }
+        $at=16
+    }
     while($at+16 -le $anchorText.Length -and [BitConverter]::ToUInt16($anchorText,$at) -eq 2){$at+=16}
     $cursor=$at
     while($cursor+2 -le $anchorText.Length -and [BitConverter]::ToUInt16($anchorText,$cursor) -ge 32){$cursor+=2}
@@ -43,32 +52,36 @@ function Assert-HwpRectangles {
     foreach($item in $paragraphs[$owner].SelectNodes('hp:run/*',$ns)){
         if([object]::ReferenceEquals($item,$r)){break}
         if($item.LocalName -ceq 't'){$prior+=$item.InnerText.Length}
+        elseif($Manuscript -and $item.LocalName -ceq 'tbl'){continue}
         elseif($item.LocalName -cnotin @('secPr','ctrl')){throw 'Unexpected item before rectangle.'}
     }
     if($prior*2 -ne $cursor-$at){throw 'Moved rectangle.'}
     $h=$Records[$start].payload;$c=$Records[$start+1].payload;$v=$ends[0].payload
     if($h.Length -notin @(48,60) -or $c.Length -notin @(239,252) -or $v.Length -ne 33 -or
-       [Text.Encoding]::ASCII.GetString($c,0,8) -cne 'cer$cer$' -or $v[0] -ne 0){throw 'Invalid rectangle records.'}
+       [Text.Encoding]::ASCII.GetString($c,0,8) -cne 'cer$cer$' -or $v[0] -gt 50 -or (!$Manuscript -and $v[0] -ne 0)){throw 'Invalid rectangle records.'}
     $id=[BitConverter]::ToUInt32($h,36);$z=[BitConverter]::ToInt32($h,24)
     $prop=[BitConverter]::ToUInt32($h,4);$flags=[BitConverter]::ToUInt32($c,36)
     $stroke=[BitConverter]::ToUInt32($c,204)
     $w=[BitConverter]::ToUInt32($h,16);$ht=[BitConverter]::ToUInt32($h,20)
     $ow=[BitConverter]::ToUInt32($c,20);$oh=[BitConverter]::ToUInt32($c,24)
+    if ($Manuscript -and ($prop -ne 0x146a4210 -or $c.Length -ne 239 -or $flags -ne 65536 -or $stroke -ne 3506438209)) { throw 'Unknown manuscript frame.' }
+    $dw=[int]$Manuscript.IsPresent
+    $lineColor=('#{0:X2}{1:X2}{2:X2}' -f $c[196],$c[197],$c[198])
     if(!$w -or !$ht -or !$ow -or !$oh -or !$id -or $z -lt 0 -or
-       $w -ne [BitConverter]::ToUInt32($c,28) -or $ht -ne [BitConverter]::ToUInt32($c,32) -or
-       [BitConverter]::ToUInt32($c,196) -ne 0 -or [BitConverter]::ToUInt32($c,200) -ne 33 -or
+       ($w-$dw) -ne [BitConverter]::ToUInt32($c,28) -or ($ht-$dw) -ne [BitConverter]::ToUInt32($c,32) -or
+       (!$Manuscript -and [BitConverter]::ToUInt32($c,196) -ne 0) -or $c[199] -ne 0 -or [BitConverter]::ToUInt32($c,200) -ne 33 -or
        $stroke -notin @([uint32]3506438209,[uint32]3506569281)){throw 'Unsupported rectangle dimensions or stroke.'}
     $filled=$c.Length -eq 252
     $inst=[BitConverter]::ToUInt32($c,$(if($filled){246}else{233}))
     $wrap=if((($prop -shr 21) -band 7) -eq 3){'IN_FRONT_OF_TEXT'}elseif($prop -eq 0x040a4110){'SQUARE'}else{throw 'Unknown rectangle wrap.'}
-    Assert-HwpPresentationAttributes $r @{id=[string]$id;zOrder=[string]$z;numberingType='PICTURE';textWrap=$wrap;textFlow='BOTH_SIDES';lock='0';dropcapstyle='None';href='';groupLevel='0';instid=[string]$inst;ratio='0'}
+    Assert-HwpPresentationAttributes $r @{id=[string]$id;zOrder=[string]$z;numberingType='PICTURE';textWrap=$wrap;textFlow='BOTH_SIDES';lock='0';dropcapstyle='None';href='';groupLevel='0';instid=[string]$inst;ratio=[string]$v[0]}
     $checks=@{
         'hp:offset'=@{x=[string][BitConverter]::ToInt32($c,8);y=[string][BitConverter]::ToInt32($c,12)}
         'hp:orgSz'=@{width=[string]$ow;height=[string]$oh}
-        'hp:curSz'=@{width=$(if($w -eq $ow){'0'}else{[string]$w});height=$(if($ht -eq $oh){'0'}else{[string]$ht})}
+        'hp:curSz'=@{width=$(if(($w-$dw) -eq $ow){'0'}else{[string]($w-$dw)});height=$(if(($ht-$dw) -eq $oh){'0'}else{[string]($ht-$dw)})}
         'hp:flip'=@{horizontal='0';vertical='0'}
         'hp:rotationInfo'=@{angle='0';centerX=[string][BitConverter]::ToUInt32($c,42);centerY=[string][BitConverter]::ToUInt32($c,46);rotateimage=[string](($flags -shr 19) -band 1)}
-        'hp:lineShape'=@{color='#000000';width='33';style='SOLID';endCap='FLAT';headStyle='NORMAL';tailStyle=$(if((($stroke -shr 16) -band 63) -eq 2){'SPEAR'}else{'NORMAL'});headfill='1';tailfill='1';headSz='MEDIUM_MEDIUM';tailSz='MEDIUM_MEDIUM';outlineStyle='NORMAL';alpha='0'}
+        'hp:lineShape'=@{color=$lineColor;width='33';style='SOLID';endCap='FLAT';headStyle='NORMAL';tailStyle=$(if((($stroke -shr 16) -band 63) -eq 2){'SPEAR'}else{'NORMAL'});headfill='1';tailfill='1';headSz='MEDIUM_MEDIUM';tailSz='MEDIUM_MEDIUM';outlineStyle='NORMAL';alpha='0'}
         'hp:shadow'=@{type='NONE';color=$(if($filled){'#B2B2B2'}else{'#000000'});offsetX='0';offsetY='0';alpha=[string]$c[-1]}
         'hp:sz'=@{width=[string]$w;widthRelTo='ABSOLUTE';height=[string]$ht;heightRelTo='ABSOLUTE';protect='0'}
         'hp:pos'=@{treatAsChar=[string]($prop -band 1);affectLSpacing='0';flowWithText=[string](($prop -shr 13) -band 1);allowOverlap=[string](($prop -shr 14) -band 1);holdAnchorAndSO='0'

@@ -19,6 +19,7 @@ struct Placement {
     flow: bool,
     affect: bool,
     paragraph: bool,
+    paper: bool,
     x: i32,
     y: i32,
     width: u32,
@@ -40,7 +41,11 @@ fn bounded(mut r: impl Read) -> Result<Vec<u8>, String> {
 fn native(bytes: &[u8]) -> Result<Vec<Placement>, String> {
     let mut out = Vec::new();
     let mut ids = HashSet::new();
+    let mut manuscript = false;
     for (tag, p) in records(bytes)? {
+        if tag == 0x47 && crate::master::grid_flag(p) {
+            manuscript = true;
+        }
         if tag != 0x47 || !p.starts_with(b" lbt") {
             continue;
         }
@@ -53,7 +58,8 @@ fn native(bytes: &[u8]) -> Result<Vec<Placement>, String> {
         let inline = flags & 1 != 0;
         // Bits 26-27 select numbering. Bit 28 is an internal layout
         // state, independent of size protection (20) and object lock (30).
-        if flags & !0x1010_2105 != 0x082A0210
+        let paper = manuscript && flags == 0x182a_2000;
+        if (!paper && flags & !0x1010_2105 != 0x082A0210)
             || (!inline && flags & 0x2000 == 0)
             || u(36) == 0
             || u(16) == 0
@@ -71,6 +77,7 @@ fn native(bytes: &[u8]) -> Result<Vec<Placement>, String> {
             flow: flags & 0x2000 != 0,
             affect: flags & 4 != 0,
             paragraph: flags & 0x100 != 0,
+            paper,
             x: n(12),
             y: n(8),
             width: u(16),
@@ -184,10 +191,17 @@ fn patch_section(xml: &[u8], source: &[Placement]) -> Result<Vec<u8>, String> {
                         ("flowWithText", u8::from(p.flow).to_string()),
                         ("allowOverlap", "0".into()),
                         ("holdAnchorAndSO", "0".into()),
-                        ("vertRelTo", "PARA".into()),
+                        ("vertRelTo", if p.paper { "PAPER" } else { "PARA" }.into()),
                         (
                             "horzRelTo",
-                            if p.paragraph { "PARA" } else { "COLUMN" }.into(),
+                            if p.paper {
+                                "PAPER"
+                            } else if p.paragraph {
+                                "PARA"
+                            } else {
+                                "COLUMN"
+                            }
+                            .into(),
                         ),
                         ("vertAlign", "TOP".into()),
                         ("horzAlign", "LEFT".into()),
@@ -333,6 +347,7 @@ mod tests {
     #[test]
     fn repairs_supported_position_and_rejects_wrong_identity() {
         let p = Placement {
+            paper: false,
             id: 123,
             z: 4,
             inline: false,

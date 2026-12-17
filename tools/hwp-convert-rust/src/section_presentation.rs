@@ -117,7 +117,7 @@ pub(crate) fn patch_archive(
     field_count: usize,
     mark_count: usize,
     click_count: usize,
-) -> Result<(Vec<u8>, usize), String> {
+) -> Result<(Vec<u8>, usize, bool), String> {
     let mut c =
         cfb::CompoundFile::open(Cursor::new(source)).map_err(|_| "Invalid HWP compound file")?;
     let h = bounded(
@@ -146,6 +146,8 @@ pub(crate) fn patch_archive(
     if paths.is_empty() || paths.keys().enumerate().any(|(i, n)| i != *n) {
         return Err("Ambiguous HWP sections".into());
     }
+    let single = paths.len() == 1;
+    let mut master = None;
     let mut sections = BTreeMap::new();
     let mut any = false;
     let mut field_ids = HashSet::new();
@@ -162,12 +164,22 @@ pub(crate) fn patch_archive(
         let expected = crate::section_data_audit::check(&body)?;
         any |= expected || options.needs_patch();
         let records = crate::paragraph_audit::records(&body)?;
+        if records
+            .iter()
+            .any(|(t, p)| *t == 0x47 && crate::master::declared(p))
+        {
+            if !single || expected || field_count != 0 || click_count != 0 {
+                return Err("Master pages require a single unmixed template".into());
+            }
+            master = Some(crate::master::source(&body)?);
+            any = true;
+        }
         let lines = if records.iter().any(|(t, _)| *t == 0x4e) {
             crate::horizontal_line::source(&body)?
         } else {
             Vec::new()
         };
-        let rect = if records.iter().any(|(t, _)| *t == 0x4f) {
+        let rect = if master.is_none() && records.iter().any(|(t, _)| *t == 0x4f) {
             crate::rectangle::source(&body)?
         } else {
             None
@@ -199,7 +211,7 @@ pub(crate) fn patch_archive(
         return Err("Automatic field census differs".into());
     }
     if !any {
-        return Ok((candidate.to_vec(), prompts));
+        return Ok((candidate.to_vec(), prompts, false));
     }
     let mut zip =
         zip::ZipArchive::new(Cursor::new(candidate)).map_err(|_| "Invalid HWPX archive")?;
@@ -208,11 +220,31 @@ pub(crate) fn patch_archive(
     }
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let mut names = HashSet::new();
+    let mut emitted = false;
+    let mut linked = false;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|_| "Invalid HWPX entry")?;
         let name = entry.name().to_owned();
         if !names.insert(name.clone()) {
             return Err("Duplicate HWPX entry".into());
+        }
+        if master.is_some() {
+            if name == crate::master::PATH {
+                return Err("Unexpected existing master".into());
+            }
+            if name == "Contents/content.hpf" {
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(entry.compression());
+                let hpf = crate::master::manifest(&bounded(&mut entry)?)?;
+                writer
+                    .start_file(name, options)
+                    .map_err(|_| "Cannot write master manifest")?;
+                writer
+                    .write_all(&hpf)
+                    .map_err(|_| "Cannot write master manifest")?;
+                linked = true;
+                continue;
+            }
         }
         if let Some((expected, options, lines, fields, rect)) = sections.remove(&name) {
             let method = entry.compression();
@@ -233,8 +265,29 @@ pub(crate) fn patch_archive(
             } else {
                 patched
             };
+            let patched = if let Some(m) = &master {
+                m.separate(&patched)?
+            } else {
+                patched
+            };
             let patched = if !fields.is_empty() {
                 crate::dynamic_fields::process(&patched, &fields, true)?
+            } else {
+                patched
+            };
+            let patched = if let Some(m) = &master {
+                let (body, part) = m.split(&patched)?;
+                writer
+                    .start_file(
+                        crate::master::PATH,
+                        zip::write::SimpleFileOptions::default().compression_method(method),
+                    )
+                    .map_err(|_| "Cannot write master part")?;
+                writer
+                    .write_all(&part)
+                    .map_err(|_| "Cannot write master part")?;
+                emitted = true;
+                body
             } else {
                 patched
             };
@@ -255,6 +308,9 @@ pub(crate) fn patch_archive(
                 .map_err(|_| "Cannot copy HWPX entry")?;
         }
     }
+    if master.is_some() && (!linked || !emitted) {
+        return Err("Missing master page output".into());
+    }
     if !sections.is_empty() {
         return Err("Missing HWPX section".into());
     }
@@ -264,6 +320,7 @@ pub(crate) fn patch_archive(
             .map_err(|_| "Cannot finish HWPX archive")?
             .into_inner(),
         prompts,
+        emitted,
     ))
 }
 

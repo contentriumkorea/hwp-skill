@@ -26,6 +26,7 @@ mod image_placement;
 mod image_refs;
 mod image_transform;
 mod inline_marks;
+mod master;
 mod page_audit;
 mod page_number_audit;
 mod paragraph_audit;
@@ -402,8 +403,11 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     let bytes = text_audit::auto_spacing::patch_archive(&data, bytes, needs_spacing_repair)?;
     let bytes = table_placement_patch::patch_archive(&data, &bytes)?;
     let bytes = column_patch::patch_archive(&data, &bytes)?;
-    let (bytes, prompts) =
+    let (bytes, prompts, master_page) =
         section_presentation::patch_archive(&data, &bytes, field_count, mark_count, click_count)?;
+    if master_page && !image_audit {
+        return Err("Master pages require independent verification".into());
+    }
     if click_fallbacks != click_drops || click_fallbacks > prompts {
         return Err("Unverified click field projection".into());
     }
@@ -446,6 +450,9 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
         .map_err(|e| e.to_string())?;
     let (pending_image, pending_formula) = audit.unwrap_or((false, false));
     let mut audits = Vec::new();
+    if master_page {
+        audits.push("master_page");
+    }
     if pending_image {
         audits.push("image");
     }

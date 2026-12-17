@@ -39,6 +39,7 @@ pub(crate) fn native(bytes: &[u8]) -> Result<Vec<Column>, String> {
     let mut cell_header = false;
     let mut in_cell = false;
     let mut paragraph_level = None;
+    let mut manuscript = false;
     while at < bytes.len() {
         let get = |p: usize| -> Result<u32, String> {
             Ok(u32::from_le_bytes(
@@ -64,6 +65,15 @@ pub(crate) fn native(bytes: &[u8]) -> Result<Vec<Column>, String> {
             .ok_or("HWP column record exceeds stream")?;
         let p = &bytes[at..end];
         at = end;
+        if tag == 0x47 && crate::master::grid_flag(p) {
+            // In a manuscript the section's ordinary first column control
+            // follows its complete nested master list, not its last cell.
+            crate::master::source(bytes)?;
+            manuscript = true;
+        }
+        if manuscript && level >= 2 {
+            continue;
+        }
         let previous_cell_header = cell_header;
         cell_header = tag == 0x48 && level == 2 && len == 47;
         if tag == 0x42 {
@@ -306,7 +316,17 @@ pub(crate) fn xml(bytes: &[u8]) -> Result<Vec<Column>, String> {
 }
 
 pub(crate) fn compare_section(source: &[u8], target: &[u8]) -> Result<(), String> {
-    if native(source)? != xml(target)? {
+    let mut expected = native(source)?;
+    if expected.len() == 1
+        && expected[0].paragraph == 0
+        && target.windows(14).any(|s| s == b"<hp:masterPage")
+        && crate::master::source(source)?.has_column()
+    {
+        let mut col = expected[0].clone();
+        col.paragraph = 1;
+        expected.push(col);
+    }
+    if expected != xml(target)? {
         return Err("HWP and HWPX column definitions differ".into());
     }
     Ok(())

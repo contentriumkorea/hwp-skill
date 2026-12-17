@@ -8,6 +8,8 @@ Import-Module (Join-Path $PSScriptRoot 'HwpSession.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'HwpPortable.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'HwpTables.psm1') -ErrorAction Stop
 
+. (Join-Path $PSScriptRoot 'HwpMasterPages.ps1')
+
 function New-HwpInspectionRecord {
     [CmdletBinding()]
     param(
@@ -23,6 +25,7 @@ function New-HwpInspectionRecord {
         [object]$Resources = ([pscustomobject]@{ fonts = @(); borderFills = @(); charShapes = @(); paraShapes = @() }),
         [object[]]$Paragraphs = @(),
         [object[]]$Sections = @(),
+        [object[]]$MasterPages = @(),
         [object]$Layout = ([pscustomobject]@{
             source = 'UNAVAILABLE'
             storedLineLayoutAvailable = $false
@@ -48,6 +51,7 @@ function New-HwpInspectionRecord {
         resources = $Resources
         paragraphs = @($Paragraphs)
         sections = @($Sections)
+        masterPages = @($MasterPages)
         layout = $Layout
         pageCount = $PageCount
         warnings = @($Warnings)
@@ -786,7 +790,9 @@ function New-HwpxNodeAddress {
         $path.Insert(0,$index)
         $current = $current.ParentNode
     }
-    if ($current.LocalName -cne 'sec' -or $current.NamespaceURI -cne 'http://www.hancom.co.kr/hwpml/2011/section') { return $null }
+    if ($current.LocalName -ceq 'masterPage' -and $current.NamespaceURI -cin @('','http://www.hancom.co.kr/hwpml/2011/master-page')) {
+        if ($Node.LocalName -cne 'run') { return $null }
+    } elseif ($current.LocalName -cne 'sec' -or $current.NamespaceURI -cne 'http://www.hancom.co.kr/hwpml/2011/section') { return $null }
     [pscustomobject][ordered]@{
         version = '1.0'; sourceSha256 = $SourceSha256; part = $Part
         path = @($path); kind = $Node.LocalName
@@ -1260,15 +1266,42 @@ function Get-HwpxSectionData {
     @($paragraphs)
 }
 
+function Get-HwpxMasterPageData {
+    param([xml]$Document,$Owner,$SourceHash,$StructureWarnings)
+    Assert-HwpxMasterDocument $Document $Owner
+    $root=$Document.DocumentElement
+    $list=$root.SelectSingleNode('*')
+    $controls=[Collections.Generic.List[object]]::new()
+    $tables=[Collections.Generic.List[object]]::new()
+    $fields=[Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    $index=New-HwpxNodeOrdinalIndex -Document $Document
+    # A shared master would affect several sections. Inspect it without edit addresses.
+    $hash=if ($Owner.Sections.Count -eq 1) { $SourceHash } else { '' }
+    $lines=@(Get-HwpxSectionData -Document $Document -SectionName $Owner.Part -Controls $controls `
+        -FieldMap $fields -Tables $tables -StructureWarnings $StructureWarnings -SourceSha256 $hash -NodeOrdinals $index)
+    $layout=Get-HwpxSectionLayoutData -Document $Document -SectionName $Owner.Part `
+        -ParagraphStartIndex 0 -SourceSha256 $hash -NodeOrdinals $index
+    [pscustomobject][ordered]@{
+        id = $Owner.Id; part = $Owner.Part; type = $root.GetAttribute('type')
+        sectionIndexes = @($Owner.Sections)
+        pageNumber = Get-HwpxNodeIntegerAttribute $root 'pageNumber'
+        pageDuplicate = Get-HwpxNodeBooleanAttribute $root 'pageDuplicate'
+        pageFront = Get-HwpxNodeBooleanAttribute $root 'pageFront'
+        textWidth = Get-HwpxNodeIntegerAttribute $list 'textWidth'
+        textHeight = Get-HwpxNodeIntegerAttribute $list 'textHeight'
+        text = $lines -join "`r`n"; paragraphs = @($layout.Paragraphs)
+        tables = @($tables); controls = @($controls); fields = [pscustomobject]$fields
+    }
+}
+
 function Get-HwpxSpineSectionEntries {
-    param($EntryMap,[long]$MaximumCharacters)
+    param($EntryMap,[long]$MaximumCharacters,$Items)
     $manifest = Read-HwpxXmlEntry -Entry $EntryMap['Contents/content.hpf'] -MaximumCharacters $MaximumCharacters
     $ns = [Xml.XmlNamespaceManager]::new($manifest.NameTable)
     $ns.AddNamespace('opf','http://www.idpf.org/2007/opf/')
     if ($null -eq $manifest.SelectSingleNode('/opf:package/opf:spine',$ns)) {
         throw [IO.InvalidDataException]::new('HWPX manifest spine is missing or invalid.')
     }
-    $items = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     foreach ($item in $manifest.SelectNodes('/opf:package/opf:manifest/opf:item',$ns)) {
         $id=$item.GetAttribute('id'); $href=$item.GetAttribute('href')
         if ([string]::IsNullOrWhiteSpace($id) -or $items.ContainsKey($id)) {
@@ -1385,8 +1418,11 @@ function Get-HwpxPackageInspection {
                 $warnings.Add('HWPX mimetype 항목이 ZIP의 첫 번째 항목이 아닙니다.')
             }
 
+            $items = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            $masterParts = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+            $masters = [Collections.Generic.List[object]]::new()
             $sectionEntries = if ($entryMap.ContainsKey('Contents/content.hpf')) {
-                @(Get-HwpxSpineSectionEntries -EntryMap $entryMap -MaximumCharacters $MaximumXmlCharacters)
+                @(Get-HwpxSpineSectionEntries -EntryMap $entryMap -MaximumCharacters $MaximumXmlCharacters -Items $items)
             } else {
                 $warnings.Add('HWPX content.hpf가 없어 구역 파일명 순서로 제한적으로 읽었습니다. 문서의 실제 읽기 순서는 검증되지 않았습니다.')
                 @(
@@ -1436,6 +1472,14 @@ function Get-HwpxPackageInspection {
                     paragraphStartIndex = $layoutParagraphs.Count - @($layoutData.Paragraphs).Count
                     paragraphCount = @($layoutData.Paragraphs).Count
                     pageDefinitions = @($layoutData.PageDefinitions)
+                    masterPageIds = @(Get-HwpxMasterReferences $document $items $masterParts $sections.Count)
+                    grid = @($document.SelectNodes("//*[local-name()='secPr']/*[local-name()='grid' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {
+                        [pscustomobject]@{
+                            lineGrid = Get-HwpxNodeIntegerAttribute $_ 'lineGrid'
+                            charGrid = Get-HwpxNodeIntegerAttribute $_ 'charGrid'
+                            wonggojiFormat = Get-HwpxNodeBooleanAttribute $_ 'wonggojiFormat'
+                        }
+                    })
                     sectionOptions = @($document.SelectNodes("//*[local-name()='secPr' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {Get-HwpxElementProperties $_})
                     startNumbers = @($document.SelectNodes("//*[local-name()='secPr']/*[local-name()='startNum' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {Get-HwpxElementProperties $_})
                     visibility = @($document.SelectNodes("//*[local-name()='secPr']/*[local-name()='visibility' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {Get-HwpxElementProperties $_})
@@ -1447,6 +1491,15 @@ function Get-HwpxPackageInspection {
                     storedPageFirstLineCount = 0
                 })
                 $lineSegmentCount += [int]$layoutData.LineSegmentCount
+            }
+
+            Assert-HwpxMasterPaths $items $masterParts
+            foreach ($owner in $masterParts.Values) {
+                if (!$entryMap.ContainsKey($owner.Part) -or $entryMap[$owner.Part].FullName -cne $owner.Part) {
+                    throw [IO.InvalidDataException]::new('Missing HWPX master page part.')
+                }
+                $masterXml=Read-HwpxXmlEntry -Entry $entryMap[$owner.Part] -MaximumCharacters $MaximumXmlCharacters
+                $masters.Add((Get-HwpxMasterPageData $masterXml $owner $sourceHash $structureWarnings))
             }
 
             $warnings.Add('HWPX를 ZIP/XML 구조로 읽고 글꼴·문단·테두리·용지 설정을 함께 검사했습니다. 최종 페이지 수와 픽셀 레이아웃은 별도 렌더러로 확인해야 합니다.')
@@ -1461,6 +1514,7 @@ function Get-HwpxPackageInspection {
                 Resources = $resources
                 Paragraphs = @($layoutParagraphs)
                 Sections = @($sections)
+                MasterPages = @($masters)
                 Layout = [pscustomobject][ordered]@{
                     source = 'HWPX_XML'
                     storedLineLayoutAvailable = $lineSegmentCount -gt 0
@@ -1547,7 +1601,7 @@ function Get-HwpInspection {
             -DetectedKind $detectedKind -Text ([string]$package.Data.Text) -Fields $package.Data.Fields `
             -Controls @($package.Data.Controls) -Tables @($package.Data.Tables) `
             -Resources $package.Data.Resources -Paragraphs @($package.Data.Paragraphs) `
-            -Sections @($package.Data.Sections) -Layout $package.Data.Layout `
+            -Sections @($package.Data.Sections) -MasterPages @($package.Data.MasterPages) -Layout $package.Data.Layout `
             -PageCount ([int]$package.Data.PageCount) `
             -Warnings @($package.Warnings)
     }

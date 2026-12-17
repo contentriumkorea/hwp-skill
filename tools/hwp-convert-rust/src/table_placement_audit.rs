@@ -14,6 +14,7 @@ struct Position {
     flow: bool,
     affect: bool,
     paragraph: bool,
+    paper: bool,
     x: i32,
     y: i32,
     width: u32,
@@ -24,7 +25,11 @@ struct Position {
 fn native(bytes: &[u8]) -> Result<Vec<Position>, String> {
     let mut out = Vec::new();
     let mut ids = HashSet::new();
+    let mut master = false;
     for (tag, p) in records(bytes)? {
+        if tag == 0x47 && crate::master::grid_flag(p) {
+            master = true;
+        }
         if tag != 0x47 || !p.starts_with(b" lbt") {
             continue;
         }
@@ -41,7 +46,8 @@ fn native(bytes: &[u8]) -> Result<Vec<Position>, String> {
         let z = signed(24);
         let width = word(16);
         let height = word(20);
-        if flags & !0x1010_2105 != 0x082A0210
+        let paper = master && flags == 0x182a_2000;
+        if (!paper && flags & !0x1010_2105 != 0x082A0210)
             || (!inline && flags & 0x2000 == 0)
             || id == 0
             || width == 0
@@ -59,6 +65,7 @@ fn native(bytes: &[u8]) -> Result<Vec<Position>, String> {
             flow: flags & 0x2000 != 0,
             affect: flags & 4 != 0,
             paragraph: flags & 0x100 != 0,
+            paper,
             x,
             y,
             width,
@@ -140,7 +147,6 @@ fn xml(bytes: &[u8]) -> Result<Vec<Position>, String> {
                     for (key, expected) in [
                         ("allowOverlap", "0"),
                         ("holdAnchorAndSO", "0"),
-                        ("vertRelTo", "PARA"),
                         ("vertAlign", "TOP"),
                         ("horzAlign", "LEFT"),
                     ] {
@@ -158,9 +164,13 @@ fn xml(bytes: &[u8]) -> Result<Vec<Position>, String> {
                         "1" => true,
                         _ => return Err("Invalid HWPX table spacing flag".into()),
                     };
-                    let paragraph = match attribute(e, "horzRelTo")?.as_str() {
-                        "COLUMN" => false,
-                        "PARA" => true,
+                    let (paragraph, paper) = match (
+                        attribute(e, "vertRelTo")?.as_str(),
+                        attribute(e, "horzRelTo")?.as_str(),
+                    ) {
+                        ("PARA", "COLUMN") => (false, false),
+                        ("PARA", "PARA") => (true, false),
+                        ("PAPER", "PAPER") => (false, true),
                         _ => return Err("Unsupported HWPX horizontal reference".into()),
                     };
                     let flow = match attribute(e, "flowWithText")?.as_str() {
@@ -175,6 +185,7 @@ fn xml(bytes: &[u8]) -> Result<Vec<Position>, String> {
                         flow,
                         affect,
                         paragraph,
+                        paper,
                         x: signed(e, "horzOffset")?,
                         y: signed(e, "vertOffset")?,
                         width: 0,

@@ -1,5 +1,7 @@
 Set-StrictMode -Version Latest
 
+. (Join-Path $PSScriptRoot 'HwpMasterAudit.ps1')
+
 function Get-HwpSectionPresentationIndexes {
     param([object[]]$Records)
     $parent=$null;$found=[Collections.Generic.List[int]]::new()
@@ -34,7 +36,7 @@ function Assert-HwpSectionOptions {
     $p=$defs[0].payload
     $flags=[BitConverter]::ToUInt32($p,4)
     $parity=($flags -shr 20) -band 3
-    if(($flags -band 0x380027) -ne $flags -or $parity -eq 3){throw 'Unsupported HWP section flags.'}
+    if((($flags -band 0x380027) -ne $flags -and $flags -ne 0x20400000) -or $parity -eq 3){throw 'Unsupported HWP section flags.'}
     $page=[BitConverter]::ToUInt16($p,20)
     if($page -eq 1 -or ($parity -ne 0 -and $page -ne 0)){throw 'Unverified HWP section page start.'}
     $ns=[Xml.XmlNamespaceManager]::new($Target.NameTable)
@@ -42,6 +44,11 @@ function Assert-HwpSectionOptions {
     $roots=$Target.SelectNodes('//hp:secPr',$ns)
     $nodes=$Target.SelectNodes('//hp:secPr/hp:visibility',$ns)
     if($roots.Count -ne 1 -or $nodes.Count -ne 1){throw 'Missing or duplicate HWPX section visibility.'}
+    $grid=$roots[0].SelectNodes('hp:grid',$ns)
+    if ($grid.Count -gt 1 -or (($flags -eq 0x20400000 -or [BitConverter]::ToUInt32($p,10)) -and $grid.Count -ne 1)) {throw 'Missing or duplicate section grid.'}
+    if ($grid.Count -and ($grid[0].GetAttribute('lineGrid') -cne [string][BitConverter]::ToInt16($p,10) -or
+        $grid[0].GetAttribute('charGrid') -cne [string][BitConverter]::ToInt16($p,12) -or
+        $grid[0].GetAttribute('wonggojiFormat') -cne [string](($flags -shr 22) -band 1))) {throw 'Converted section grid differs.'}
     $v=$nodes[0]
     $start=$roots[0].SelectNodes('hp:startNum',$ns)
     if($start.Count -ne 1 -or $start[0].GetAttribute('pageStartsOn') -cne @('BOTH','EVEN','ODD')[$parity] -or
@@ -114,8 +121,13 @@ function Assert-HwpSectionPresentationConversionForAudit {
                     if($Source.Compressed){$bytes=[Contentrium.HwpSkill.CompoundFileReader]::ExpandDeflate($bytes,536870912)}
                     $records=@(Get-HwpPortableRecords $bytes)
                     Assert-HwpSectionOptions $records $target
+                    $manuscript=$false
+                    if ($section.PSObject.Properties['masterPageCount'] -and $section.masterPageCount -gt 0) {
+                        $manuscript=$section.masterPages.Count -eq 1 -and $section.masterPages[0].type -ceq 'BOTH'
+                        Join-HwpMasterForAudit $zip $target $records $section
+                    }
                     if($null -ne $RectangleSections){
-                        $boxes=Assert-HwpRectangles $records $target
+                        $boxes=Assert-HwpRectangles $records $target -Manuscript:$manuscript
                         if($boxes){$RectangleSections[[string]$section.name]=$boxes}
                     }
                     if($null -ne $LineSections){

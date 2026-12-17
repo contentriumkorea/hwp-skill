@@ -43,7 +43,10 @@ pub(crate) fn source(bytes: &[u8]) -> Result<Options, String> {
         }
         let flags = u32::from_le_bytes(p[4..8].try_into().unwrap());
         let parity = (flags >> 20) & 3;
-        if flags & !0x0038_0027 != 0 || parity == 3 {
+        if (!crate::master::grid_flag(p)
+            && (flags & !0x0038_0027 != 0 || p[10..14].iter().any(|&v| v != 0)))
+            || parity == 3
+        {
             return Err("Unverified HWP section flags".into());
         }
         // Two native multi-section fixtures explicitly label each odd/even
@@ -258,6 +261,9 @@ mod tests {
             assert_eq!(source(&p).is_ok(), accepted);
         }
         p[8..12].fill(0);
+        p[14] = 1;
+        assert!(source(&p).is_err());
+        p[14] = 0;
         p[26] = 1;
         assert!(source(&p).is_err());
         assert!(source(&p[..30]).is_err());

@@ -55,6 +55,7 @@ fn native_text(bytes: &[u8]) -> Result<Vec<u16>, String> {
 
 #[derive(Default)]
 struct SectionFeatures {
+    master: bool,
     fields: bool,
     lines: bool,
     rectangles: bool,
@@ -103,6 +104,7 @@ fn native_paragraphs(
             }
             0x47 => {
                 let b = &bytes[offset..end];
+                features.master |= crate::master::declared(b);
                 features.fields |=
                     matches!(b.get(..4), Some(b"rsu%" | b"tdd%" | b"etd%" | b"klc%"))
                         || crate::inline_marks::supported(b);
@@ -322,6 +324,7 @@ pub(crate) fn compare(
     let mut transient_cells = 0usize;
     let mut has_lines = false;
     let mut has_rectangles = false;
+    let single = sections.len() == 1;
     for (index, path) in sections {
         let raw = read_bounded(
             compound
@@ -347,6 +350,26 @@ pub(crate) fn compare(
             LIMIT,
         )?;
         crate::section_presentation::compare_section(&body, &xml)?;
+        // Feed both trees to every paragraph, field, table and style check
+        // in native record order, after checking the actual ZIP relationship.
+        let xml = if features.master {
+            if !single {
+                return Err("Mixed master sections".into());
+            }
+            let part = read_bounded(
+                zip.by_name(crate::master::PATH)
+                    .map_err(|_| "Missing master page")?,
+                LIMIT,
+            )?;
+            let manifest = read_bounded(
+                zip.by_name("Contents/content.hpf")
+                    .map_err(|_| "Missing master manifest")?,
+                LIMIT,
+            )?;
+            crate::master::source(&body)?.join(&xml, &part, &manifest)?
+        } else {
+            xml
+        };
         if features.fields {
             let fields = crate::dynamic_fields::source(&body, &mut field_ids, &mut marks)?;
             if !fields.is_empty() {
@@ -366,8 +389,10 @@ pub(crate) fn compare(
         spacing_styles.compare_section(&body, &xml)?;
         font_styles.compare_section(&body, &xml)?;
         if features.rectangles {
-            let rect = crate::rectangle::source(&body)?.ok_or("Missing HWP rectangle")?;
-            crate::rectangle::process(&xml, &rect, false)?;
+            if !features.master {
+                let rect = crate::rectangle::source(&body)?.ok_or("Missing HWP rectangle")?;
+                crate::rectangle::process(&xml, &rect, false)?;
+            }
             has_rectangles = true;
         } else if !features.lines {
             pictures.compare_section(&body, &xml, &assets)?;

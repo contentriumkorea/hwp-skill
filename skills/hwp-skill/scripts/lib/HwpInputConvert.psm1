@@ -228,6 +228,21 @@ function Assert-HwpInputConversionContent {
     if($Actual.Status -notin @('PASS','PASS_WITH_WARNINGS') -or $Actual.DetectedKind -cne 'HWPX-ZIP'){
         throw 'Converted package is not readable HWPX.'
     }
+    if ($Actual.PSObject.Properties['masterPages'] -and $Actual.masterPages.Count) {
+        if ($Actual.masterPages.Count -ne 1 -or $Source.sections.Count -ne 1 -or $Source.sections[0].masterPageCount -ne 1 -or
+            $Actual.masterPages[0].id -cne 'masterpage0' -or $Actual.masterPages[0].part -cne 'Contents/masterpage0.xml' -or
+            $Actual.masterPages[0].type -cne $Source.sections[0].masterPages[0].type -or
+            $Actual.paragraphs.Count -ne $Source.sections[0].masterPages[0].paragraphStartIndex -or
+            $Actual.tables.Count -ne 0 -or $Actual.masterPages[0].tables.Count -ne $Source.tables.Count) {
+            throw 'Converted master or table owner differs.'
+        }
+        # Preserve public body-only views. Native order includes the master at the end.
+        $Actual=[pscustomobject]@{
+            Sections=$Actual.sections;Resources=$Actual.resources
+            Paragraphs=@($Actual.paragraphs)+@($Actual.masterPages[0].paragraphs)
+            Tables=@($Actual.masterPages[0].tables)
+        }
+    }
     if(@($Source.Paragraphs).Count -ne @($Actual.Paragraphs).Count){throw 'Converted paragraph count differs.'}
     for($i=0;$i -lt @($Source.Paragraphs).Count;$i++){
         if(-not (Test-HwpConversionTextEqual $Source.Paragraphs[$i].text $Actual.Paragraphs[$i].text)){
@@ -647,7 +662,7 @@ function Invoke-HwpInputWorker {
         $pending=$false
         if($null -ne $native -and $r.status -ceq 'PENDING_AUDIT' -and $r.engine -ceq 'HwpForge Rust' -and $null -ne $r.PSObject.Properties['warningCount'] -and $null -ne $r.PSObject.Properties['audits']){
             $audits=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$valid=$true
-            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','image_fill','line','rectangle','dynamic_fields','inline_marks','click_prompt','click','formula','page_number','hyperlink','cell_state','header_footer') -or -not $audits.Add([string]$name)){$valid=$false}}
+            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','image_fill','line','rectangle','dynamic_fields','inline_marks','click_prompt','click','formula','page_number','hyperlink','cell_state','header_footer','master_page') -or -not $audits.Add([string]$name)){$valid=$false}}
             $expected=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             if($audits.Contains('image')){$null=$expected.Add('image.geometry.audit_pending: picture source correspondence and rendering require independent verification')}
             if($audits.Contains('formula')){$null=$expected.Add('field.formula.audit_pending: formula field output requires independent preservation verification')}
@@ -728,11 +743,30 @@ function Invoke-HwpToHwpx {
         $source=Get-HwpPortableInspection -LiteralPath $snapshot -ExpectedSha256 $sourceHash -MaximumFileBytes 104857600
         if($source.Status -notin @('PASS','PASS_WITH_WARNINGS')){throw ($source.Errors -join ' ')}
         if($source.Data.TrackedChanges){throw '변경 추적 이력의 손실을 막기 위해 이 파일의 HWPX 변환을 중단했습니다. 원본 HWP를 읽을 수 있습니다.'}
+        $withMaster=$false
+        foreach ($section in $source.Data.Sections) {
+            if ($section.masterPageCount -gt 0) {
+                if ($source.Data.Sections.Count -ne 1 -or $section.masterPageCount -ne 1 -or $section.masterPages.Count -ne 1 -or
+                    $section.masterPages[0].type -cnotin @('BOTH','OPTIONAL_PAGE')) {
+                    throw '여러 바탕쪽의 적용 범위를 검증할 수 없어 변환을 중단했습니다. 원본은 읽을 수 있습니다.'
+                }
+                $withMaster=$true
+            }
+            foreach ($grid in $section.grid) {
+                if (!$withMaster -and ($grid.lineGrid -ne 0 -or $grid.charGrid -ne 0 -or $grid.wonggojiFormat)) {
+                    throw '원고지 또는 구역 격자 간격의 손실을 막기 위해 변환을 중단했습니다.'
+                }
+            }
+        }
         $candidate=Join-Path $workspace 'candidate.hwpx'
         $worker=Invoke-HwpInputWorker -InputPath $snapshot -OutputPath $candidate -Workspace $workspace
+        if ($withMaster -ne ($worker.engine -ceq 'HwpForge Rust' -and $worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'master_page')) {
+            throw '바탕쪽을 독립적으로 검증할 수 없는 변환 결과입니다.'
+        }
         $transientCellCount=Assert-HwpTransientCellState -Source $source.Data -Worker $worker
         $actual=Get-HwpInspection -LiteralPath $candidate
         if($actual.Sha256 -cne $worker.outputSha256){throw 'Converted candidate differs from worker output.'}
+        if($actual.MasterPages.Count -ne [int]$withMaster){throw '변환된 바탕쪽 개수가 원본과 다릅니다.'}
         if($worker.engine -ceq 'HwpForge' -and (Repair-HwpPythonCellMarginInheritance -Path $candidate -Source $source.Data -Actual $actual)){
             $actual=Get-HwpInspection -LiteralPath $candidate
         }
@@ -824,6 +858,7 @@ function Invoke-HwpToHwpx {
         if($null -ne $fit -and $fit.Splits.Count -gt 0){$result.Warnings+=@("새 작업본에서 본문 높이를 넘는 표 $($fit.Splits.Count)개를 셀 단위로 쪽을 넘기도록 변경했습니다. 셀 내용은 유지했고 실제 쪽 배치는 미검증입니다.")}
         if($null -ne $fit -and $fit.Resized.Count -gt 0){$result.Warnings+=@("새 작업본에서 표 $($fit.Resized.Count)개의 열 너비를 비례 축소했습니다. 글자와 병합 범위를 유지했으며 줄바꿈과 쪽 배치가 달라질 수 있습니다.")}
         if($null -ne $fit -and $fit.Count -gt 0){$result.Warnings+=@("본문 영역에 맞춰 표 $($fit.Count)개의 바깥 여백을 줄였습니다. 안쪽 여백은 유지했습니다.")}
+        if($withMaster){$result.Warnings+=@('원본 바탕쪽을 본문과 분리하여 적용 위치와 문단을 대조했습니다. 한컴에서의 반복 배치와 자동 쪽 번호 표시는 미검증입니다.')}
         if($dynamicSections.Count){$result.Warnings+=@('날짜 또는 사용자 정보 필드의 원래 명령·표시값·서식을 보존했습니다. 한글에서 여는 환경에 따라 값이 갱신될 수 있으므로 외부 공유 전 확인하세요.')}
         if($formulaAudited){$result.Warnings+=@('수식 명령과 저장된 결과는 대조했으나 한컴에서 수식 재계산 동작은 검증하지 않았습니다.')}
         if($transientCellCount -gt 0){$result.Warnings+=@("표 셀 ${transientCellCount}개의 HWP 작업 상태값은 한컴의 HWPX 저장 방식과 같이 전달되지 않습니다. 원본 HWP는 보존했으며 한컴에서의 실제 표시·편집 상태는 확인이 필요합니다.")}

@@ -1,4 +1,4 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Import-Module (Join-Path $PSScriptRoot 'HwpCommon.psm1')
@@ -58,6 +58,7 @@ function Export-HwpxPdf {
         if((Get-HwpSha256 $snapshot) -cne $data.SourceSha256){throw 'Source changed while snapshotting.'}
         $inspection=Get-HwpxPackageInspection -LiteralPath $snapshot -MaximumUncompressedBytes 67108864 -MaximumXmlCharacters 16777216
         if($inspection.Status -notin @('PASS','PASS_WITH_WARNINGS')){throw ($inspection.Errors -join ';')}
+        if($inspection.Data.MasterPages.Count -gt 0){throw '현재 PDF 엔진은 바탕쪽을 그리지 못합니다. 바탕쪽이 빠진 PDF를 내보내지 않고 HWPX를 보존했습니다.'}
         $archive=[IO.Compression.ZipFile]::OpenRead($snapshot)
         try{foreach($entry in $archive.Entries){if($entry.FullName -match '(?i)(encrypt|drm|signature|(^|/)(scripts?|macros?)(/|\.))'){throw 'Protected, signed or active-content HWPX is not converted.'}}}finally{$archive.Dispose()}
         $mode=$PdfMode

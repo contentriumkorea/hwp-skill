@@ -55,7 +55,9 @@ pub(crate) fn check(source: &[u8]) -> Result<bool, String> {
             section_level = None;
         }
         if tag == 0x48 && section_level.is_some_and(|parent| level == parent + 1) {
-            return Err("HWP master page lists need a matching HWPX master page".into());
+            if length != 34 || level != 2 || crate::master::source(source).is_err() {
+                return Err("HWP master page lists need a matching HWPX master page".into());
+            }
         }
         if tag == 0x57 && section_level.is_some_and(|parent| level == parent + 1) {
             if found
