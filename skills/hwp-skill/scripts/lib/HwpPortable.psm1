@@ -4,6 +4,8 @@ Import-Module (Join-Path $PSScriptRoot 'HwpCommon.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'HwpTables.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'HwpDocumentModel.psm1') -ErrorAction Stop
 
+. (Join-Path $PSScriptRoot 'HwpFormObject.ps1')
+
 $compoundReaderType = 'Contentrium.HwpSkill.CompoundFileReader' -as [type]
 if ($null -eq $compoundReaderType) {
     Add-Type -Path (Join-Path $PSScriptRoot 'HwpCompoundFile.cs') -ErrorAction Stop
@@ -261,6 +263,7 @@ function Complete-HwpPortableTableContext {
         $textDirection = switch ([int]$cellContext.TextDirectionCode) {
             0 { 'HORIZONTAL' }
             1 { 'VERTICAL' }
+            2 { 'VERTICALALL' }
             default { 'UNKNOWN_{0}' -f [int]$cellContext.TextDirectionCode }
         }
         $lineWrap = switch ([int]$cellContext.LineWrapCode) {
@@ -355,6 +358,9 @@ function Get-HwpPortableSectionData {
     $masterTypes=[Collections.Generic.Queue[string]]::new()
     $master=$null
     $inSectionDefinition=$false
+    $formHeader=$null
+    $formLevel=-1
+    $formWarning=$false
     $declaredMasters=0
     $optionalCount=0
     $activeLayoutParagraph = $null
@@ -542,6 +548,35 @@ function Get-HwpPortableSectionData {
             $activeTable.ActiveCell.CurrentParagraph = $activeTable.ActiveParagraph
         }
 
+        # A form is a control next to the paragraph, not a text run or a
+        # click-here field. Only its immediate child may supply its value.
+        if ($tagId -eq 0x5B) {
+            if ($Controls.Count -ge $MaximumControls) { throw 'Form object count exceeds the control limit.' }
+            $instance=''
+            $display=$null
+            $props=[pscustomobject]@{element='unknown';masked=$true}
+            try {
+                if ($null -eq $formHeader -or $level -ne $formLevel+1) { throw 'Unknown form parent.' }
+                $form=Read-HwpFormObject $payload $formHeader
+                $props=$form.properties
+                $display=$form.displayText
+                $instance=[string][BitConverter]::ToUInt32($formHeader,36)
+            } catch {
+                if (!$formWarning) {
+                    $StructureWarnings.Add('일부 양식 개체의 구조를 확인하지 못해 값을 표시하지 않았습니다.')
+                    $formWarning=$true
+                }
+            }
+            $Controls.Add([pscustomobject]@{
+                index=$Controls.Count; ctrlId='form'; userDesc=$props.element; instanceId=$instance
+                section=$SectionName; source='hwp-portable'; properties=$props; displayText=$display
+            })
+        }
+        $formHeader=$null
+        if ($tagId -eq 0x47 -and $size -ge 4 -and [Text.Encoding]::ASCII.GetString($payload,0,4) -ceq 'mrof') {
+            $formHeader=$payload
+            $formLevel=$level
+        }
         if ($tagId -in @(0x4D, 0x55, 0x58)) {
             if ($Controls.Count -ge $MaximumControls) {
                 throw [IO.InvalidDataException]::new("$SectionName 개체 수가 문서 전체 안전 한도를 초과했습니다.")
@@ -963,6 +998,9 @@ function Get-HwpPortableInspection {
             '글꼴·글자 모양·문단 모양·테두리/배경·저장된 줄 좌표·용지 설정과 표 구조를 읽었습니다.',
             '줄 배치와 페이지 수는 HWP에 저장된 레이아웃 캐시 기준이며, 설치 글꼴 대체까지 반영한 최종 픽셀 렌더링은 별도 렌더러로 확인해야 합니다.'
         )
+        if (@($controls | Where-Object ctrlId -ceq 'form').Count) {
+            $warnings += '입력 상자·단추 등 양식 개체는 controls에서 별도로 확인하세요. 연결 명령과 암호 입력값을 표시하지 않으며, 양식 개체가 있는 HWP는 읽기만 지원합니다.'
+        }
         if (@($sections | Where-Object { $_.masterPageCount -gt 0 }).Count) {
             $warnings += '바탕쪽 범위는 sections[].masterPages의 전체 문단·표 목록 기준입니다. HWP의 본문 스트림 목록에는 바탕쪽 내용도 포함됩니다.'
         }

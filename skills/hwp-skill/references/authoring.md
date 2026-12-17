@@ -234,6 +234,7 @@ XML 요소·속성과 변경하지 않은 파트의 비압축 바이트를 보�
 | `delete-paragraph` | 텍스트 전용 문단 `address`, `expectedText` |
 | `replace-run-text` | run의 `address`, `expectedText`, `text` |
 | `replace-text-part` | run의 `address`, 해당 부분의 `partIndex`, `expectedText`, `text` |
+| `set-form-value` | 양식 개체의 `address`, `name`, `expectedText`, `text` |
 | `fill-click-here` | 누름틀 시작의 `address`, `name`, `expectedText`, `text` |
 | `set-run-style` | 문단/run 주소와 검사한 기존 `charPrIDRef` |
 | `set-paragraph-style` | 문단 주소와 검사한 기존 `paraPrIDRef` |
@@ -322,6 +323,20 @@ keepWithNext/keepLines/widowOrphan/pageBreakBefore를 지원한다. 일반 작�
 4. 누름틀 시작·끝 사이에서 한 문단 안의 일반 텍스트 요소 하나만 수정한다. 앞뒤 글자와 글꼴은 유지하고 입력 상태 `dirty`를 1로 바꾼다. 보호된 셀·필드, 중첩, 중복 ID, 불명확한 명령 및 외부 데이터 바인딩은 거부한다. 날짜·사용자 정보·계산식 필드에 일반 문자 치환을 적용하지 않는다.
 5. 필드 밖에서 여러 요소가 섞인 run은 `Paragraphs[].charShapeRuns[].textParts[]` 중 하나를 선택한다. `replace-text-part`에는 run 주소와 해당 조각의 `partIndex` 및 `text`를 각각 `partIndex`, `expectedText`로 넣고 변경값을 `text`에 넣는다. 표·그림·탭 같은 경계를 가로지르지 않는다.
 6. 새 HWPX를 검사해 표시 문구, 입력칸 수·식별자, 표·그림·주변 텍스트를 비교한다. 새 파일에는 오래된 미리보기와 해당 선언이 남지 않는다. 입력칸을 특정할 수 없으면 누락한 항목을 밝히고, 빈 문단 추가로 대체하지 않는다.
+
+## 양식 개체 값 수정
+
+`Controls[]`에서 `ctrlId=form`인 개체를 찾는다. HWP·HWT의 대화형 양식 개체는 읽기 전용이다. HWPX·HWTX에서는 `properties.element`, 주변 제목과 `address`를 대조한다. `enabled`와 `editable`이 모두 참이고 잠금·비밀번호·외부 연결·실행 명령이 없는 일반 양식만 수정한다.
+
+`edit-hwpx`의 작업에 `type`을 `set-form-value`로 지정하고 검사에서 받은 전체 `address`, `properties.name`에 해당하는 `name`, 원래 값 `expectedText`, 새 값 `text`를 문자열 값 기준으로 전달한다.
+
+| 개체 | 원래 값 | 허용하는 새 값 |
+|---|---|---|
+| 입력란 `edit` | `displayText` | 길이 제한과 숫자 전용 조건을 지키는 일반 문자 |
+| 독립 체크 상자 `checkBtn` | `properties.value` | `CHECKED` 또는 `UNCHECKED` |
+| 콤보·목록 `comboBox`, `listBox` | `properties.value` | `properties.items[].value` 중 하나. 표시 이름과 저장값을 구분한다. |
+
+라디오 단추·명령 단추·스크롤 막대와 연결된 양식은 읽기만 한다. 문서에 들어 있는 명령을 실행하지 않는다. 수정한 HWPX를 다시 검사해 값과 선택지, 다른 개체와 표 구조를 확인한다. 이 양식 개체가 들어 있는 문서는 내장 PDF 변환을 지원하지 않는다.
 
 ## 근사 미리보기와 최종 HWP 변환
 

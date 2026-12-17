@@ -640,6 +640,7 @@ function Export-HwpxPreview {
 '@)
         $body = [Text.StringBuilder]::new()
         if ($inspection.Data.MasterPages.Count -gt 0) { Add-PreviewWarning $context 'Master pages and manuscript grids are not reproduced.' }
+        if (@($inspection.Data.Controls | Where-Object ctrlId -ceq 'form').Count) { Add-PreviewWarning $context 'Form controls and their displayed values are not reproduced.' }
         foreach ($section in $inspection.Data.Sections) {
             $xml = Read-PreviewXml ($archive.GetEntry($section.Name))
             $pages = @($section.PageDefinitions)

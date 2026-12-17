@@ -59,6 +59,7 @@ function Export-HwpxPdf {
         $inspection=Get-HwpxPackageInspection -LiteralPath $snapshot -MaximumUncompressedBytes 67108864 -MaximumXmlCharacters 16777216
         if($inspection.Status -notin @('PASS','PASS_WITH_WARNINGS')){throw ($inspection.Errors -join ';')}
         if($inspection.Data.MasterPages.Count -gt 0){throw '현재 PDF 엔진은 바탕쪽을 그리지 못합니다. 바탕쪽이 빠진 PDF를 내보내지 않고 HWPX를 보존했습니다.'}
+        if(@($inspection.Data.Controls | Where-Object ctrlId -ceq 'form').Count){throw '양식 개체의 입력값이 빠질 수 있어 PDF 출력을 중단했습니다. 원본 HWPX를 보존했습니다.'}
         $archive=[IO.Compression.ZipFile]::OpenRead($snapshot)
         try{foreach($entry in $archive.Entries){if($entry.FullName -match '(?i)(encrypt|drm|signature|(^|/)(scripts?|macros?)(/|\.))'){throw 'Protected, signed or active-content HWPX is not converted.'}}}finally{$archive.Dispose()}
         $mode=$PdfMode

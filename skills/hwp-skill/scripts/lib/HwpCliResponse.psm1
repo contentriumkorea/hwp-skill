@@ -20,7 +20,7 @@ function Get-HwpInspectionResponseSummary {
     foreach ($key in 'status','path','sha256','detectedKind','pageCount','layout','warnings','errors') {
         if ($map.Contains($key)) { $summary[$key] = $map[$key] }
     }
-    foreach ($key in 'paragraphs','tables','controls','sections') {
+    foreach ($key in 'paragraphs','tables','controls','sections','masterPages') {
         if ($map.Contains($key)) { $summary[$key + 'Count'] = @($map[$key]).Count }
     }
     [pscustomobject]$summary

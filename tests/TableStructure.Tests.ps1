@@ -444,7 +444,7 @@ Describe 'HWP 표 구조 복원' {
         $merged.Width | Should Be 6000
         $merged.Margins.Bottom | Should Be 142
         $merged.TextDirectionCode | Should Be 2
-        $merged.TextDirection | Should Be 'UNKNOWN_2'
+        $merged.TextDirection | Should Be 'VERTICALALL'
         $merged.LineWrapCode | Should Be 1
         $merged.LineWrap | Should Be 'KEEP_LINE'
         $merged.VerticalAlignmentCode | Should Be 2
@@ -613,5 +613,46 @@ Describe 'HWP master lists follow their owning section, not the header list size
         ($s.MasterPages.type -join ',') | Should Be 'EVEN,ODD,OPTIONAL_PAGE'
         ($s.MasterPages.paragraphStartIndex -join ',') | Should Be '1,2,4'
         ($s.MasterPages.paragraphCount -join ',') | Should Be '1,1,1'
+    }
+}
+
+Describe 'Length-delimited binary form data' {
+    It 'separates input boxes from paragraph text and never returns masked values or commands' {
+        $controls=[Collections.Generic.List[object]]::new()
+        $bytes=[Collections.Generic.List[byte]]::new()
+        $header=[byte[]]::new(46)
+        [Text.Encoding]::ASCII.GetBytes('mrof').CopyTo($header,0)
+        $bytes.AddRange((New-TestHwpRecord 66 0 ([byte[]]::new(24))))
+        foreach($kind in 'text','mask','bad','orphan','duplicate'){
+            if ($kind -cne 'orphan') { $bytes.AddRange((New-TestHwpRecord 71 1 $header)) }
+            $a='Name:wstring:3:가 나 Command:wstring:8:TEST_CMD TabOrder:int:3 Enabled:bool:1 Editable:bool:1 '
+            $b='CharShapeID:int:0 '
+            $display=if ($kind -ceq 'text') {'A :🌳'}else{'HIDDEN'}
+            $mask=if ($kind -ceq 'mask') {'1:*'} else {'0:'}
+            $c='Text:wstring:'+$display.Length+':'+$display+' PasswordChar:wstring:'+$mask+' '
+            if ($kind -ceq 'duplicate') { $c+='Text:wstring:1:x ' }
+            $s='CommonSet:set:'+$a.Length+':'+$a+' CharShapeSet:set:'+$b.Length+':'+$b+' EditSet:set:'+$c.Length+':'+$c+' '
+            $payload=[Collections.Generic.List[byte]]::new()
+            $payload.AddRange([Text.Encoding]::ASCII.GetBytes('tde+tde+'))
+            Add-TestUInt32 $payload $s.Length
+            Add-TestUInt16 $payload $s.Length
+            $payload.AddRange([Text.Encoding]::Unicode.GetBytes($s))
+            if ($kind -ceq 'bad') { $payload[8]=0 }
+            $bytes.AddRange((New-TestHwpRecord 91 2 $payload.ToArray()))
+        }
+        $null=& $script:portableModuleInfo {
+            param($bytes,$controls)
+            Get-HwpPortableSectionData -Bytes $bytes -SectionName Section0 -Controls $controls
+        } $bytes.ToArray() $controls
+        $controls.Count | Should Be 5
+        $controls[0].ctrlId | Should Be 'form'
+        $controls[0].properties.name | Should Be '가 나'
+        $controls[0].properties.tabOrder | Should Be 3
+        $controls[0].displayText | Should Be 'A :🌳'
+        $controls[0].properties.hasCommand | Should Be $true
+        $controls[1].properties.masked | Should Be $true
+        $controls[1].displayText | Should BeNullOrEmpty
+        ($controls.userDesc -join ',') | Should Be 'edit,edit,unknown,unknown,unknown'
+        ($controls|ConvertTo-Json -Depth 10 -Compress) | Should Not Match 'HIDDEN|TEST_CMD'
     }
 }

@@ -12,16 +12,19 @@ function Read-HwpClickHeaderForAudit {
     if($units -gt 32768 -or $tail+8 -ne $Bytes.Length -or [BitConverter]::ToUInt32($Bytes,$tail+4) -ne 0){throw 'Unsupported HWP click field length or trailer.'}
     $encoding=[Text.UnicodeEncoding]::new($false,$false,$true)
     try{$command=$encoding.GetString($Bytes,11,2*$units)}catch{throw 'Invalid HWP click field text.'}
-    if($Prompt -and $command -cmatch '\A(?=[가-힣 .]*[가-힣])([가-힣 .]{1,256})[;]\z'){
+    $legacyHelp=$false
+    if($Prompt -and $command -cmatch '\A(?=[가-힣一-鿿 .,()]*[가-힣])([가-힣一-鿿 .,()]{1,256})[;](?:(?=[가-힣一-鿿 .,()]*[가-힣])([가-힣一-鿿 .,()]{1,256})[;])?\z'){
         $literal=$Matches[1]
-        $body='Direction:wstring:{0}:{1} HelpState:wstring:0:  ' -f $literal.Length,$literal
+        $legacyText=[string]$Matches[2]
+        $legacyHelp=$legacyText.Length -gt 0
+        $body='Direction:wstring:{0}:{1} HelpState:wstring:{2}:{3}  ' -f $literal.Length,$literal,$legacyText.Length,$legacyText
         $command='Clickhere:set:{0}:{1}' -f ($body.Length-1),$body
     }
     $parsed=Read-HwpPlainClickCommand $command
     $hint=$parsed.Hint
     $help=$parsed.Help
     $id=[BitConverter]::ToUInt32($Bytes,$tail);if($id -eq 0){throw 'Missing HWP click field ID.'}
-    [pscustomobject]@{Id=$id;Command=$command;Hint=$hint;Help=$help;Name=$null;NameSeen=$false}
+    [pscustomobject]@{Id=$id;Command=$command;Hint=$hint;Help=$help;Name=$null;NameSeen=$false;LegacyHelp=$legacyHelp}
 }
 
 function Read-HwpClickNameForAudit {

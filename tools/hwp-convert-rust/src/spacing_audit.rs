@@ -72,7 +72,7 @@ fn xml_line(e: &BytesStart<'_>, modern: bool) -> Result<Line, String> {
     Ok(Line { kind, value })
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy)]
 struct Candidate {
     modern: Option<Line>,
     legacy: Option<Line>,
@@ -95,7 +95,45 @@ fn required_namespace(e: &BytesStart<'_>) -> Result<Option<String>, String> {
     Ok(found)
 }
 
-fn xml_lines(bytes: &[u8]) -> Result<HashMap<u32, Metrics>, String> {
+impl Candidate {
+    // The default branch carries the source units exactly. HwpUnitChar uses
+    // signed division by two, truncating toward zero. Accept a half-unit only
+    // when the corresponding original integer also survived in the default.
+    fn matches(&self, expected: Metrics) -> bool {
+        let mut ok = true;
+        let present = self.legacy.is_some() || self.direct.is_some();
+        for v in [self.legacy, self.direct].into_iter().flatten() {
+            ok &= v == expected.line;
+        }
+        if let Some(modern) = self.modern {
+            let mut line = expected.line;
+            if present && line.kind != 0 {
+                line.value = (line.value / 2) * 2;
+            }
+            ok &= modern == line;
+        }
+        let base = self.legacy_margin.or(self.direct_margin);
+        for values in [self.legacy_margin, self.direct_margin]
+            .into_iter()
+            .flatten()
+        {
+            ok &= values.map(|x| x.unwrap_or(0)) == expected.margins;
+        }
+        if let Some(modern) = self.modern_margin {
+            for (i, value) in expected.margins.iter().copied().enumerate() {
+                let exact = base.is_some_and(|b| b[i] == Some(value));
+                let rounded = if exact { (value / 2) * 2 } else { value };
+                ok &=
+                    modern[i].unwrap_or(0) == rounded && (rounded == value || modern[i].is_some());
+            }
+        } else if base.is_none() {
+            ok &= expected.margins == [0; 5];
+        }
+        ok
+    }
+}
+
+fn xml_lines(bytes: &[u8]) -> Result<HashMap<u32, Candidate>, String> {
     let mut reader = Reader::from_reader(bytes);
     let mut result = HashMap::new();
     let mut current: Option<(u32, usize, Candidate)> = None;
@@ -216,19 +254,10 @@ fn xml_lines(bytes: &[u8]) -> Result<HashMap<u32, Metrics>, String> {
                 depth = depth.checked_sub(1).ok_or("Invalid HWPX header nesting")?;
                 if e.local_name().as_ref() == "paraPr" {
                     let (key, parent, c) = current.take().ok_or("Missing HWPX paragraph style")?;
-                    let line = c
-                        .modern
-                        .or(c.legacy)
-                        .or(c.direct)
-                        .ok_or("Missing HWPX line spacing")?;
-                    let margins = c
-                        .modern_margin
-                        .or(c.legacy_margin)
-                        .or(c.direct_margin)
-                        .unwrap_or([None; 5])
-                        .map(|v| v.unwrap_or(0));
-                    let value = Metrics { line, margins };
-                    if parent != depth || result.insert(key, value).is_some() {
+                    if c.modern.or(c.legacy).or(c.direct).is_none() {
+                        return Err("Missing HWPX line spacing".into());
+                    }
+                    if parent != depth || result.insert(key, c).is_some() {
                         return Err("Ambiguous HWPX paragraph style".into());
                     }
                 } else if current.is_some() && path.pop().is_none() {
@@ -248,7 +277,7 @@ fn xml_lines(bytes: &[u8]) -> Result<HashMap<u32, Metrics>, String> {
 
 pub(crate) struct Styles {
     source: Vec<Metrics>,
-    target: HashMap<u32, Metrics>,
+    target: HashMap<u32, Candidate>,
 }
 impl Styles {
     pub(crate) fn parse(source: &[u8], target: &[u8]) -> Result<Self, String> {
@@ -273,29 +302,28 @@ impl Styles {
             }
         }
         let mut reader = Reader::from_reader(target);
-        let mut actual = Vec::new();
+        let mut index = 0;
         loop {
             match reader
                 .read_event()
                 .map_err(|_| "Invalid HWPX section XML")?
             {
                 Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "p" => {
-                    if actual.len() >= 1_000_000 {
-                        return Err("Too many HWPX paragraphs".into());
+                    let value = self
+                        .target
+                        .get(&id(&e, "paraPrIDRef")?)
+                        .ok_or("Missing HWPX paragraph style")?;
+                    if !native.get(index).is_some_and(|&v| value.matches(v)) {
+                        return Err("HWP and HWPX paragraph spacing differs".into());
                     }
-                    actual.push(
-                        *self
-                            .target
-                            .get(&id(&e, "paraPrIDRef")?)
-                            .ok_or("Missing HWPX paragraph style")?,
-                    );
+                    index += 1;
                 }
                 Event::DocType(_) => return Err("HWPX DTD is not allowed".into()),
                 Event::Eof => break,
                 _ => {}
             }
         }
-        if native != actual {
+        if index != native.len() {
             return Err("HWP and HWPX paragraph spacing differs".into());
         }
         Ok(())
@@ -305,6 +333,59 @@ impl Styles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn half_unit_rounding_needs_both_the_matching_fallback_and_truncated_case() {
+        let native = Metrics {
+            line: Line {
+                kind: 1,
+                value: 1001,
+            },
+            margins: [401, 1, -401, 0, 0],
+        };
+        let candidate = Candidate {
+            legacy: Some(native.line),
+            modern: Some(Line {
+                kind: 1,
+                value: 1000,
+            }),
+            modern_margin: Some([Some(400), Some(0), Some(-400), None, None]),
+            legacy_margin: Some(native.margins.map(Some)),
+            ..Default::default()
+        };
+        assert!(candidate.matches(native));
+        for broken in [
+            Candidate {
+                legacy: None,
+                ..candidate
+            },
+            Candidate {
+                legacy_margin: None,
+                ..candidate
+            },
+            Candidate {
+                modern_margin: Some([Some(402), Some(0), Some(-400), None, None]),
+                ..candidate
+            },
+            Candidate {
+                modern_margin: Some([Some(400), None, Some(-400), None, None]),
+                ..candidate
+            },
+            Candidate {
+                legacy_margin: Some([Some(400), Some(1), Some(-401), None, None]),
+                ..candidate
+            },
+            Candidate {
+                modern: Some(Line {
+                    kind: 1,
+                    value: 1002,
+                }),
+                ..candidate
+            },
+        ] {
+            assert!(!broken.matches(native));
+        }
+    }
+
     #[test]
     fn modern_and_legacy_measurements_use_correct_scales() {
         let mut info = ((54u32 << 20) | 0x19).to_le_bytes().to_vec();

@@ -194,7 +194,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # Reserve the ARM runner for native integration. Portable tests
+        # exercise macOS Intel before both native architectures are built.
+        os: [windows-latest, ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     defaults:
       run:

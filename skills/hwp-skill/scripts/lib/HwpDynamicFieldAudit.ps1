@@ -27,6 +27,7 @@ function Get-HwpDynamicFieldDefinition {
             ':1년 2월 3일 (6);만든 날짜' {'YYYY년 M월 D일 (E)'}
             '\:1년 2월 3일 (6);0;' {'YYYY년 M월 D일 (E)'}
             ':!년 2월 3일;만든 날짜' {'YY년 M월 D일'}
+            '\:1年 2月 3日;0;' {'YYYY年 M月 D日'}
             default {throw 'Unverified date format.'}
         }
     }else{throw 'Unsupported automatic field.'}
@@ -115,10 +116,16 @@ function Assert-HwpDynamicFieldParagraph {
             $field=$Entry.fields[$next]
             $code=if($open){4}else{$field.marker}
             if($open -and $field.type -ceq 'CLICK_HERE'){
-                if([BitConverter]::ToString($text,$offset,16) -cne '04-00-6B-6C-63-09-01-00-00-00-00-00-00-00-04-00' -or
+                $endMarker=if($field.params.Contains('HelpState')){'04-00-6B-6C-63-25-01-00-00-00-00-00-00-00-04-00'}else{'04-00-6B-6C-63-09-01-00-00-00-00-00-00-00-04-00'}
+                if([BitConverter]::ToString($text,$offset,16) -cne $endMarker -or
                    ![string]::Equals($unicode.GetString($text,$displayStart,$offset-$displayStart),$field.params.Direction,[StringComparison]::Ordinal)){
                     throw 'Click prompt display or end marker differs.'
                 }
+            }elseif($open -and $field.type -cin @('DATE','DOC_DATE','USER_INFO') -and
+                [BitConverter]::ToUInt16($text,$offset) -eq 4 -and [BitConverter]::ToUInt16($text,$offset+14) -eq 4 -and
+                [BitConverter]::ToUInt64($text,$offset+6) -eq 0 -and
+                [BitConverter]::ToUInt32($text,$offset+2) -eq (([uint32]$field.kind -band 0x00ffffff) -bor 0x08000000)){
+                # Legacy automatic field end, retaining the matching three ID bytes.
             }elseif([BitConverter]::ToUInt16($text,$offset) -ne $code -or
                [BitConverter]::ToUInt16($text,$offset+14) -ne $code -or
                [BitConverter]::ToUInt64($text,$offset+6) -ne 0 -or
@@ -208,15 +215,18 @@ function Assert-HwpDynamicFields {
                 $field=Get-HwpInlineMarkDefinition $rec.payload $metadata
             }else{
                 if([Text.Encoding]::ASCII.GetString($rec.payload,0,4) -ceq 'klc%'){
-                    if($r+1 -ge $Records.Count -or $Records[$r+1].tagId -ne 0x57 -or
-                       $Records[$r+1].level -ne $rec.level+1){throw 'Missing click prompt name record.'}
                     $definition=Read-HwpClickHeaderForAudit -Bytes $rec.payload -Prompt
-                    $name=Read-HwpClickNameForAudit $Records[$r+1].payload
-                    if($definition.Help.Length -or !$definition.Hint.Length -or $definition.Hint.Contains(' XML:set:')){
+                    if($r+1 -lt $Records.Count -and $Records[$r+1].tagId -eq 0x57 -and $Records[$r+1].level -eq $rec.level+1){
+                        $name=Read-HwpClickNameForAudit $Records[$r+1].payload
+                    }elseif($definition.LegacyHelp -and $rec.level -eq 1 -and $r+1 -lt $Records.Count -and $Records[$r+1].tagId -eq 0x42 -and $Records[$r+1].level -eq 0){
+                        $name=''
+                    }else{throw 'Missing click prompt name record.'}
+                    if(($definition.Help.Length -and !$definition.LegacyHelp) -or !$definition.Hint.Length -or $definition.Hint.Contains(' XML:set:')){
                         throw 'Unverified click prompt metadata.'
                     }
                     $field=[pscustomobject]@{id=[string]$definition.Id;type='CLICK_HERE';marker=3;kind='627272811';name=$name
                         params=[ordered]@{Prop='9';Command=$definition.Command;Direction=$definition.Hint}}
+                    if($definition.LegacyHelp){$field.params.HelpState=$definition.Help}
                 }else{
                     $field=Get-HwpDynamicFieldDefinition $rec.payload
                 }

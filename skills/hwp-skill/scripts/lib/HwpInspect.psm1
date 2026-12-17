@@ -9,6 +9,7 @@ Import-Module (Join-Path $PSScriptRoot 'HwpPortable.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'HwpTables.psm1') -ErrorAction Stop
 
 . (Join-Path $PSScriptRoot 'HwpMasterPages.ps1')
+. (Join-Path $PSScriptRoot 'HwpHwpxFormObject.ps1')
 
 function New-HwpInspectionRecord {
     [CmdletBinding()]
@@ -412,7 +413,8 @@ function Get-HwpxTextToken {
         # Text in a nested paragraph is inspected as its own paragraph; control
         # metadata or object text must not become text of the enclosing run.
         if ($ancestor.LocalName -in @('ctrl','fieldBegin','fieldEnd','secPr','subList','drawText',
-                'tbl','pic','equation','footNote','endNote','header','footer','rect','ellipse','line')) {return $null}
+                'tbl','pic','equation','footNote','endNote','header','footer','rect','ellipse','line',
+                'edit','btn','radioBtn','checkBtn','comboBox','listBox','scrollBar')) {return $null}
         if ($ancestor.LocalName -eq 't') {$insideText=$true}
         $ancestor=$ancestor.ParentNode
     }
@@ -931,6 +933,10 @@ function Get-HwpxSectionLayoutData {
 function Get-HwpxElementProperties {
     param([Xml.XmlNode]$Node,[int]$Depth=0,[switch]$PreserveXml)
     if ($null -eq $Node) {return $null}
+    if ($Node.NamespaceURI -ceq 'http://www.hancom.co.kr/hwpml/2011/paragraph' -and
+        $Node.LocalName -cin @('edit','btn','radioBtn','checkBtn','comboBox','listBox','scrollBar')) {
+        return (Get-HwpxFormObjectData $Node).properties
+    }
     $attributes=[ordered]@{}
     # Qualified extension attributes must not replace unqualified schema values.
     foreach ($a in $Node.Attributes) {$attributes[$a.Name]=$a.Value}
@@ -1187,13 +1193,28 @@ function Get-HwpxSectionData {
         autoNum = 'autoNum'
         pageNum = 'pageNum'
     }
+    $formNames=@('edit','btn','radioBtn','checkBtn','comboBox','listBox','scrollBar')
+    $hasForms=$false
     $fieldControls=[Collections.Generic.Dictionary[Xml.XmlNode,object]]::new()
     foreach ($node in @($Document.SelectNodes(
         "//*[local-name()='tbl' or local-name()='pic' or local-name()='fieldBegin' or " +
         "local-name()='equation' or local-name()='footNote' or local-name()='endNote' or " +
         "local-name()='header' or local-name()='footer' or local-name()='rect' or local-name()='ellipse' or local-name()='line' or local-name()='bookmark' or " +
-        "local-name()='compose' or local-name()='dutmal' or local-name()='indexmark' or local-name()='autoNum' or local-name()='pageNum']"
+        "local-name()='compose' or local-name()='dutmal' or local-name()='indexmark' or local-name()='autoNum' or local-name()='pageNum' or " +
+        "(namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph' and (local-name()='edit' or local-name()='btn' or local-name()='radioBtn' or " +
+        "local-name()='checkBtn' or local-name()='comboBox' or local-name()='listBox' or local-name()='scrollBar'))]"
     ))) {
+        if ($node.LocalName -cin $formNames) {
+            $hasForms=$true
+            $form=Get-HwpxFormObjectData $node
+            $controls.Add([pscustomobject]@{
+                index=$Controls.Count; ctrlId='form'; userDesc=$node.LocalName
+                instanceId=$node.GetAttribute('id'); section=$SectionName; source='hwpx-package'
+                properties=$form.properties; displayText=$form.displayText
+                address=New-HwpxNodeAddress $node $SectionName $SourceSha256 -NodeOrdinals $NodeOrdinals
+            })
+            continue
+        }
         $controls.Add([pscustomobject]@{
             index = $Controls.Count
             address = New-HwpxNodeAddress $node $SectionName $SourceSha256 -NodeOrdinals $NodeOrdinals
@@ -1260,6 +1281,9 @@ function Get-HwpxSectionData {
         }
     }
 
+    if ($hasForms) {
+        $StructureWarnings.Add('양식 개체는 일반 텍스트와 구분해 controls에 표시합니다. 연결 명령과 암호 입력값은 표시하지 않습니다.')
+    }
     Get-HwpxTableStructures -Document $Document -SectionName $SectionName -Tables $Tables `
         -StructureWarnings $StructureWarnings -SourceSha256 $SourceSha256 -NodeOrdinals $NodeOrdinals
 

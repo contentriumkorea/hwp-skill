@@ -19,7 +19,7 @@
     "inheritanceResolved":false,"semanticAuditComplete":false
   },
   "scopedEditOperations": [
-    "set-page", "replace-run-text", "replace-text-part", "fill-click-here", "set-run-style", "set-paragraph-style",
+    "set-page", "replace-run-text", "replace-text-part", "fill-click-here", "set-form-value", "set-run-style", "set-paragraph-style",
     "set-run-format", "set-paragraph-format", "merge-cells", "split-cell",
     "set-table-cell", "set-cell-content", "set-cell-format", "set-table-format",
     "insert-table-row", "insert-table-column", "delete-table-row", "delete-table-column", "replace-image",

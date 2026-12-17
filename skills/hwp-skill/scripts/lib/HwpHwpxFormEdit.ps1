@@ -218,3 +218,82 @@ function Remove-ScopedPreviewReferences {
         }
     }
 }
+
+# Expose only data changes on unbound form controls. Radio buttons share
+# state with other controls and cannot be toggled independently.
+function Get-ScopedFormValueTarget {
+    param([Xml.XmlElement]$Node,$Operation,$FieldIndex)
+    $kind=$Node.LocalName
+    $run=$Node.ParentNode
+    if ($run.LocalName -cne 'run' -or $run.ParentNode.LocalName -cne 'p' -or
+        $FieldIndex.Inside.Contains($run) -or $FieldIndex.Inside.Contains($run.ParentNode) -or
+        $run.SelectSingleNode(".//*[local-name()='fieldBegin' or local-name()='fieldEnd']")) {
+        throw 'Form control must be in a plain paragraph run, outside fields.'
+    }
+    if ($Operation['name'] -isnot [string] -or !$Node.HasAttribute('name') -or
+        ![string]::Equals($Node.GetAttribute('name'),$Operation['name'],[StringComparison]::Ordinal)) {
+        throw 'Form control name differs.'
+    }
+    foreach ($flag in 'enabled','editable') {
+        if ($Node.GetAttribute($flag) -cnotin @('1','true')) { throw 'Only explicitly enabled and editable forms can be changed.' }
+    }
+    foreach ($flag in 'lock','protect','readOnly') {
+        if ($Node.HasAttribute($flag) -and $Node.GetAttribute($flag) -cnotin @('0','false')) {
+            throw 'Locked or read-only form control.'
+        }
+    }
+    if ($Node.GetAttribute('command') -or $Node.GetAttribute('passwordChar') -or
+        $Node.SelectSingleNode(".//*[local-name()='parameterset' or local-name()='metaTag' or local-name()='script' or local-name()='ctrl']")) {
+        throw 'Bound, scripted and password controls are read-only.'
+    }
+    foreach ($child in $Node.SelectNodes('*')) {
+        if ($child.NamespaceURI -cne $script:ScopedHp -or
+            $child.LocalName -cnotin @('sz','pos','outMargin','formCharPr','shapeComment','text','listItem') -or $child.SelectSingleNode('*')) {
+            throw 'Unexpected interactive form content.'
+        }
+    }
+    $attr=''
+    $target=$Node
+    $value=$Operation['text']
+    $ns=New-ScopedNamespaces $Node.OwnerDocument
+    switch -CaseSensitive ($kind) {
+        'edit' {
+            $texts=$Node.SelectNodes('hp:text',$ns)
+            if ($texts.Count -ne 1 -or $texts[0].Attributes.Count -or
+                $texts[0].ChildNodes.Count -gt 1 -or
+                ($texts[0].HasChildNodes -and $texts[0].FirstChild.NodeType -notin @('Text','Whitespace','SignificantWhitespace')) -or
+                $Node.SelectSingleNode('hp:listItem',$ns)) { throw 'One literal form text node is required.' }
+            $target=$texts[0]
+            if ($Node.HasAttribute('maxLength')) {
+                $limit=Get-ScopedXmlInteger $Node 'maxLength'
+                if ($limit -lt 1 -or $value.Length -gt $limit) { throw 'Value exceeds form maxLength.' }
+            }
+            if ($Node.HasAttribute('numOnly') -and $Node.GetAttribute('numOnly') -cnotin @('0','false') -and
+                ($Node.GetAttribute('numOnly') -cnotin @('1','true') -or $value -cnotmatch '\A[0-9]*\z')) {
+                throw 'Numeric form requires digits.'
+            }
+        }
+        'checkBtn' {
+            $attr='value'
+            if ($Node.GetAttribute('radioGroupName') -or $Node.SelectSingleNode('hp:listItem|hp:text',$ns) -or
+                $Node.GetAttribute('value') -cnotin @('CHECKED','UNCHECKED') -or $value -cnotin @('CHECKED','UNCHECKED')) {
+                throw 'Only independent, two-state checkbox values are supported.'
+            }
+        }
+        {$_ -cin @('comboBox','listBox')} {
+            $attr='selectedValue'
+            $choices=$Node.SelectNodes('hp:listItem',$ns)
+            $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            if ($choices.Count -gt 4096 -or $Node.SelectSingleNode('hp:text',$ns)) { throw 'Invalid form option list.' }
+            foreach ($item in $choices) {
+                if (!$item.HasAttribute('value') -or !$seen.Add($item.GetAttribute('value'))) { throw 'Missing or duplicate form option.' }
+            }
+            if (!$seen.Contains($value)) { throw 'Value is absent from form options.' }
+        }
+        default { throw 'Unsupported interactive form edit.' }
+    }
+    if ($attr -and !$target.HasAttribute($attr)) { throw 'Missing form value attribute.' }
+    $original=if ($attr) { $target.GetAttribute($attr) } else { $target.InnerText }
+    if (![string]::Equals($original,$Operation['expectedText'],[StringComparison]::Ordinal)) { throw 'Form expectedText differs.' }
+    return @{Target=$target; Attribute=$attr}
+}

@@ -47,6 +47,7 @@ fn date_format(command: &str) -> Result<&'static str, String> {
             Ok("YYYY년 M월 D일 (E)")
         }
         ":!년 2월 3일;만든 날짜" => Ok("YY년 M월 D일"),
+        r"\:1年 2月 3日;0;" => Ok("YYYY年 M月 D日"),
         _ => Err("Unsupported HWP date mask".into()),
     }
 }
@@ -57,7 +58,7 @@ struct Field {
     id: u32,
     begin: String,
     end: String,
-    hint: Option<String>,
+    hint: Option<(String, bool)>,
 }
 
 fn header(b: &[u8]) -> Result<Field, String> {
@@ -121,29 +122,28 @@ pub(crate) fn is_prompt(b: &[u8]) -> bool {
     b.starts_with(b"klc%\x01\0\0\0")
 }
 
-fn prompt(b: &[u8], meta: &[u8]) -> Result<Field, String> {
-    if !is_prompt(b)
-        || b.len() < 19
-        || b.len() > 16384
-        || b[8] != 9
-        || !meta.starts_with(&[0x1b, 2, 1, 0, 0, 0, 0, 0x40, 1, 0])
-        || meta.len() < 12
-        || meta.len() > 4108
-    {
+fn prompt(b: &[u8], meta: Option<&[u8]>) -> Result<Field, String> {
+    if !is_prompt(b) || b.len() < 19 || b.len() > 16384 || b[8] != 9 {
         return Err("Invalid click prompt header or name".into());
     }
     let end = 11 + 2 * usize::from(u16::from_le_bytes([b[9], b[10]]));
-    if end + 8 != b.len()
-        || b[end + 4..] != [0; 4]
-        || integer(&b[end..]) == 0
-        || meta.len() != 12 + 2 * usize::from(u16::from_le_bytes([meta[10], meta[11]]))
-    {
+    if end + 8 != b.len() || b[end + 4..] != [0; 4] || integer(&b[end..]) == 0 {
         return Err("Invalid click prompt identity or length".into());
     }
     let id = integer(&b[end..]);
     let kind = integer(b);
     let mut command = decode(&b[11..end])?;
-    let name = decode(&meta[12..])?;
+    let name = match meta {
+        Some(data)
+            if (12..=4108).contains(&data.len())
+                && data.starts_with(&[0x1b, 2, 1, 0, 0, 0, 0, 0x40, 1, 0])
+                && data.len() == 12 + 2 * usize::from(u16::from_le_bytes([data[10], data[11]])) =>
+        {
+            decode(&data[12..])?
+        }
+        Some(_) => return Err("Invalid click prompt name record".into()),
+        None => String::new(),
+    };
     if command
         .chars()
         .chain(name.chars())
@@ -151,23 +151,41 @@ fn prompt(b: &[u8], meta: &[u8]) -> Result<Field, String> {
     {
         return Err("Invalid click prompt character".into());
     }
-    // Older blank templates store just a literal Korean hint followed by
-    // a single delimiter. Convert only that alphabet, never arbitrary commands.
+    // Older blank templates store a literal Korean hint, optionally followed
+    // by a help string. Neither part can contain a command or data binding.
+    let mut help = String::new();
     if let Some(literal) = command.strip_suffix(';') {
-        if literal.is_empty()
-            || literal.chars().count() > 256
-            || !literal.chars().any(|c| ('가'..='힣').contains(&c))
-            || !literal
-                .chars()
-                .all(|c| ('가'..='힣').contains(&c) || matches!(c, ' ' | '.'))
-        {
+        let plain = |s: &str| {
+            !s.is_empty()
+                && s.chars().count() <= 256
+                && s.chars().any(|c| ('가'..='힣').contains(&c))
+                && s.chars().all(|c| {
+                    ('가'..='힣').contains(&c)
+                        || ('一'..='鿿').contains(&c)
+                        || matches!(c, ' ' | '.' | ',' | '(' | ')')
+                })
+        };
+        let hint = if let Some((hint, value)) = literal.split_once(';') {
+            if !plain(value) {
+                return Err("Invalid legacy prompt help".into());
+            }
+            help = value.to_owned();
+            hint
+        } else {
+            literal
+        };
+        if !plain(hint) {
             return Err("Invalid legacy click prompt".into());
         }
         let body = format!(
-            "Direction:wstring:{}:{literal} HelpState:wstring:0:  ",
-            literal.encode_utf16().count()
+            "Direction:wstring:{}:{hint} HelpState:wstring:{}:{help}  ",
+            hint.encode_utf16().count(),
+            help.encode_utf16().count()
         );
         command = format!("Clickhere:set:{}:{body}", body.encode_utf16().count() - 1);
+    }
+    if meta.is_none() && help.is_empty() {
+        return Err("Missing click prompt name".into());
     }
     let (total, body) = command
         .strip_prefix("Clickhere:set:")
@@ -175,7 +193,12 @@ fn prompt(b: &[u8], meta: &[u8]) -> Result<Field, String> {
         .ok_or("Unknown click prompt instruction")?;
     let (size, hint) = body
         .strip_prefix("Direction:wstring:")
-        .and_then(|s| s.strip_suffix(" HelpState:wstring:0:  "))
+        .and_then(|s| {
+            s.strip_suffix(&format!(
+                " HelpState:wstring:{}:{help}  ",
+                help.encode_utf16().count()
+            ))
+        })
         .and_then(|s| s.split_once(':'))
         .ok_or("Unverified click prompt suffix")?;
     if hint.is_empty()
@@ -186,18 +209,29 @@ fn prompt(b: &[u8], meta: &[u8]) -> Result<Field, String> {
         return Err("Click prompt lengths or bindings are not supported".into());
     }
     use quick_xml::escape::escape;
+    let count = if help.is_empty() { 3 } else { 4 };
+    let extra = if help.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<hp:stringParam name="HelpState">{}</hp:stringParam>"#,
+            escape(&help)
+        )
+    };
     let begin = format!(
         concat!(
             r#"<hp:ctrl><hp:fieldBegin id="{}" type="CLICK_HERE" name="{}" editable="1" dirty="0" zorder="-1" fieldid="{}" metaTag="">"#,
-            r#"<hp:parameters cnt="3" name=""><hp:integerParam name="Prop">9</hp:integerParam>"#,
+            r#"<hp:parameters cnt="{}" name=""><hp:integerParam name="Prop">9</hp:integerParam>"#,
             r#"<hp:stringParam name="Command">{}</hp:stringParam><hp:stringParam name="Direction">{}</hp:stringParam>"#,
-            "</hp:parameters></hp:fieldBegin></hp:ctrl>"
+            "{}</hp:parameters></hp:fieldBegin></hp:ctrl>"
         ),
         id,
         escape(&name),
         kind,
+        count,
         escape(&command),
-        escape(hint)
+        escape(hint),
+        extra
     );
     let end = format!(r#"<hp:ctrl><hp:fieldEnd beginIDRef="{id}" fieldid="{kind}"/></hp:ctrl>"#);
     Ok(Field {
@@ -206,7 +240,7 @@ fn prompt(b: &[u8], meta: &[u8]) -> Result<Field, String> {
         id,
         begin,
         end,
-        hint: Some(hint.to_owned()),
+        hint: Some((hint.to_owned(), !help.is_empty())),
     })
 }
 
@@ -289,12 +323,26 @@ fn render(p: &[u8], text: &[u8], runs: &[u8], fields: &[Field]) -> Result<String
                 let field = fields
                     .get(selected)
                     .ok_or("Missing automatic field header")?;
-                if let (true, Some(hint)) = (open, &field.hint) {
-                    if marker != b"\x04\0klc\x09\x01\0\0\0\0\0\0\0\x04\0"
-                        || decode(&text[display_start..offset * 2])? != *hint
-                    {
+                if let (true, Some((hint, with_help))) = (open, &field.hint) {
+                    let end = if *with_help {
+                        b"\x04\0klc%\x01\0\0\0\0\0\0\0\x04\0"
+                    } else {
+                        b"\x04\0klc\x09\x01\0\0\0\0\0\0\0\x04\0"
+                    };
+                    if marker != end || decode(&text[display_start..offset * 2])? != *hint {
                         return Err("Click prompt display or terminator differs".into());
                     }
+                } else if open
+                    && field.marker == 3
+                    && matches!(&field.kind.to_le_bytes(), b"rsu%" | b"tdd%" | b"etd%")
+                    && marker[..2] == [4, 0]
+                    && marker[2..5] == field.kind.to_le_bytes()[..3]
+                    && marker[5] == 8
+                    && marker[6..14] == [0; 8]
+                    && marker[14..] == [4, 0]
+                {
+                    // Older automatic field terminators store the property byte
+                    // in place of '%' while the complete start ID still matches.
                 } else if code != (if open { 4 } else { field.marker })
                     || integer(&marker[2..]) != field.kind
                     || marker[6..14] != [0; 8]
@@ -365,7 +413,15 @@ pub(crate) fn source(
                 }
                 let f = if is_prompt(b) {
                     match records.get(i + 1) {
-                        Some(&(0x57, inner, meta)) if inner == level + 1 => prompt(b, meta)?,
+                        Some(&(0x57, inner, meta)) if inner == level + 1 => prompt(b, Some(meta))?,
+                        Some(&(0x42, 0, _))
+                            if level == 1
+                                && b.ends_with(&[0; 4])
+                                && b.len() >= 21
+                                && &b[b.len() - 10..b.len() - 8] == b";\0" =>
+                        {
+                            prompt(b, None)?
+                        }
                         _ => return Err("Missing click prompt name".into()),
                     }
                 } else {
@@ -661,12 +717,22 @@ mod tests {
             bytes[8] = 9;
             bytes
         };
-        let legacy = prompt(&header("이름 입력;"), &name).unwrap();
+        let legacy = prompt(&header("이름 입력;"), Some(&name)).unwrap();
         let body = "Direction:wstring:5:이름 입력 HelpState:wstring:0:  ";
         let exact = format!("Clickhere:set:{}:{body}", body.encode_utf16().count() - 1);
-        let current = prompt(&header(&exact), &name).unwrap();
+        let current = prompt(&header(&exact), Some(&name)).unwrap();
         assert!(current.begin.contains("name=\"&amp;\""));
         assert_eq!(legacy.begin, current.begin);
+        let dual = prompt(&header("입력(例);도움말.;"), Some(&name)).unwrap();
+        assert!(dual
+            .begin
+            .contains(r#"name="HelpState">도움말.</hp:stringParam>"#));
+        assert!(dual.begin.contains("HelpState:wstring:4:도움말."));
+        assert!(prompt(&header("입력;도움말.;"), None).is_ok());
+        assert!(prompt(&header("입력;도움말.;"), Some(&[])).is_err());
+        assert!(prompt(&header("입력;"), None).is_err());
+        assert!(prompt(&header(&exact), None).is_err());
+        assert!(prompt(&header("입력;도움;메모;"), Some(&name)).is_err());
         for bad in [
             "a;",
             "문서;;",
@@ -675,10 +741,10 @@ mod tests {
             "이름\n;",
             "Clickhere:set:3:Direction:wstring:1:x",
         ] {
-            assert!(prompt(&header(bad), &name).is_err());
+            assert!(prompt(&header(bad), Some(&name)).is_err());
         }
         name[10] = 2;
-        assert!(prompt(&header(&exact), &name).is_err());
+        assert!(prompt(&header(&exact), Some(&name)).is_err());
     }
 
     #[test]
@@ -705,6 +771,19 @@ mod tests {
         }
         assert!(process(b"<hp:p><hp:run><hp:pic/></hp:run></hp:p>", &values, true).is_err());
         assert!(source(&fixture(), &mut ids, &mut 0).is_err());
+    }
+
+    #[test]
+    fn legacy_auto_field_end_requires_matching_kind_and_verified_property() {
+        let mut data = fixture();
+        let end = data.windows(6).position(|b| b == b"\x04\0tdd%").unwrap();
+        data[end + 5] = 8;
+        assert!(source(&data, &mut HashSet::new(), &mut 0).is_ok());
+        for (offset, value) in [(2, b'x'), (5, 7), (6, 1), (14, 3)] {
+            let mut bad = data.clone();
+            bad[end + offset] = value;
+            assert!(source(&bad, &mut HashSet::new(), &mut 0).is_err());
+        }
     }
 
     #[test]

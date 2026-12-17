@@ -129,7 +129,7 @@ fn native_tables(bytes: &[u8]) -> Result<(Vec<Table>, usize), String> {
             let direction = props & 7;
             let wrap = (props >> 3) & 3;
             let vertical = (props >> 5) & 3;
-            if direction > 1 || wrap > 2 || vertical > 2 {
+            if direction > 2 || wrap > 2 || vertical > 2 {
                 return Err("Unsupported HWP cell text direction, wrapping or alignment".into());
             }
             let mut margins = four_u16(data, base + 16)?;
@@ -340,6 +340,7 @@ fn xml_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
                                 c.direction = match attribute(&e, "textDirection")?.as_str() {
                                     "HORIZONTAL" => 0,
                                     "VERTICAL" => 1,
+                                    "VERTICALALL" => 2,
                                     _ => return Err("Unsupported HWPX cell text direction".into()),
                                 };
                                 c.vertical = match attribute(&e, "vertAlign")?.as_str() {
@@ -398,19 +399,32 @@ fn xml_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
 // Identify each cell by its table, row and column. A nested table must
 // never consume the outer cell's text flow setting.
 type WrapKey = (usize, u32, u32);
-pub(crate) type Wraps = std::collections::BTreeMap<WrapKey, &'static str>;
+pub(crate) type Wraps = std::collections::BTreeMap<WrapKey, (&'static str, &'static str)>;
 
 pub(crate) fn cell_wraps(source: &[u8]) -> Result<Wraps, String> {
     let mut map = Wraps::new();
     for (index, table) in native_tables(source)?.0.into_iter().enumerate() {
         for cell in table.cells {
+            if cell.wrap == 0 && cell.direction == 0 {
+                continue;
+            }
+            let direction = match cell.direction {
+                0 => "HORIZONTAL",
+                1 => "VERTICAL",
+                2 => "VERTICALALL",
+                _ => return Err("Unsupported cell direction".into()),
+            };
             let label = match cell.wrap {
-                0 => continue,
+                0 => "BREAK",
                 1 => "SQUEEZE",
                 2 => "KEEP",
                 _ => return Err("Unsupported cell line wrapping".into()),
             };
-            if map.len() >= 100_000 || map.insert((index, cell.row, cell.col), label).is_some() {
+            if map.len() >= 100_000
+                || map
+                    .insert((index, cell.row, cell.col), (label, direction))
+                    .is_some()
+            {
                 return Err("Invalid or duplicate native cell wrap address".into());
             }
         }
@@ -496,7 +510,7 @@ pub(crate) fn patch_wraps(xml: Vec<u8>, mut map: Wraps) -> Result<Vec<u8>, Strin
                     let (index, slot) = tables.last_mut().ok_or("Orphan wrap cell end")?;
                     let cell = slot.take().ok_or("Missing wrap cell")?;
                     let (row, col) = cell.addr.ok_or("Missing wrap address")?;
-                    if let Some(value) = map.remove(&(*index, row, col)) {
+                    if let Some((value, direction)) = map.remove(&(*index, row, col)) {
                         let (lo, hi) = cell.range.ok_or("Missing text flow list")?;
                         let mut sub = Reader::from_reader(&xml[lo..hi]);
                         let Event::Start(node) =
@@ -506,7 +520,10 @@ pub(crate) fn patch_wraps(xml: Vec<u8>, mut map: Wraps) -> Result<Vec<u8>, Strin
                         };
                         let revised = crate::table_placement_patch::rewrite(
                             &node,
-                            &[("lineWrap", value.into())],
+                            &[
+                                ("lineWrap", value.into()),
+                                ("textDirection", direction.into()),
+                            ],
                             false,
                         )?;
                         patches.push((lo, hi, revised));
@@ -607,6 +624,36 @@ mod tests {
             records.extend_from_slice(&data);
         }
         records
+    }
+
+    #[test]
+    fn cell_direction_and_wrapping_follow_the_same_native_address() {
+        let xml=br#"<hp:tbl><hp:tr><hp:tc><hp:subList textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER"></hp:subList><hp:cellAddr colAddr="0" rowAddr="0"/></hp:tc></hp:tr></hp:tbl>"#;
+        for (n, label, wrap) in [
+            (1, "VERTICAL", "BREAK"),
+            (10, "VERTICALALL", "SQUEEZE"),
+            (16, "HORIZONTAL", "KEEP"),
+        ] {
+            let mut src = hwp_table_with_flags(0);
+            let at = src.len() - 34 + 4;
+            src[at] = n;
+            let map = cell_wraps(&src).unwrap();
+            let fixed = patch_wraps(xml.to_vec(), map.clone()).unwrap();
+            let text = std::str::from_utf8(&fixed).unwrap();
+            assert!(text.contains(&format!(r#"textDirection="{label}""#)));
+            assert!(text.contains(&format!(r#"lineWrap="{wrap}""#)));
+            assert!(text.contains(r#"vertAlign="CENTER""#));
+            assert!(patch_wraps(
+                std::str::from_utf8(xml)
+                    .unwrap()
+                    .replace("rowAddr=\"0\"", "rowAddr=\"1\"")
+                    .into_bytes(),
+                map
+            )
+            .is_err());
+            src[at] = 3;
+            assert!(cell_wraps(&src).is_err());
+        }
     }
 
     #[test]

@@ -26,3 +26,31 @@ Describe 'HWP paragraph unit interpretation' {
         $result.shape.lineSpacing.value | Should Be 160
     }
 }
+
+Describe 'HWP half-unit conversion audit' {
+    $script:unitModule=Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpInputConvert.psm1') -Force -PassThru
+    $script:units='<hh:paraPr xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">'+
+        '<hp:switch><hp:case hp:required-namespace="http://www.hancom.co.kr/hwpml/2016/HwpUnitChar">'+
+        '<hh:margin><hc:left value="200" unit="HWPUNIT"/><hc:intent value="-200" unit="HWPUNIT"/></hh:margin><hh:lineSpacing value="500" type="FIXED" unit="HWPUNIT"/></hp:case>'+
+        '<hp:default><hh:margin><hc:left value="401" unit="HWPUNIT"/><hc:intent value="-401" unit="HWPUNIT"/></hh:margin><hh:lineSpacing value="1001" type="FIXED" unit="HWPUNIT"/></hp:default></hp:switch></hh:paraPr>'
+    It 'requires the original signed value and truncation toward zero in one switch' {
+        { & $script:unitModule { param($x)
+            Assert-HwpHalfUnit ([xml]$x) 'left' 401
+            Assert-HwpHalfUnit ([xml]$x) 'intent' -401
+            Assert-HwpHalfUnit ([xml]$x) 'lineSpacing' 1001 'FIXED'
+        } $script:units } | Should Not Throw
+    }
+    It 'rejects unrelated, differently scaled and incorrectly rounded measurements' {
+        foreach ($bad in @(
+            $script:units.Replace('200','201')
+            $script:units.Replace('401','402')
+            $script:units.Replace('HWPUNIT','POINT')
+            $script:units.Replace('HwpUnitChar','Unexpected')
+            $script:units.Replace('<hp:default>','</hp:switch><hp:switch><hp:default>')
+        )) {
+            { & $script:unitModule { param($x) Assert-HwpHalfUnit ([xml]$x) 'left' 401 } $bad } | Should Throw
+        }
+        { & $script:unitModule { param($x) Assert-HwpHalfUnit ([xml]$x) 'lineSpacing' 1001 'PERCENT' } ($script:units.Replace('FIXED','PERCENT')) } | Should Throw
+        { & $script:unitModule { param($x) Assert-HwpHalfUnit ([xml]$x) 'left' 400 } ($script:units.Replace('401','400')) } | Should Throw
+    }
+}

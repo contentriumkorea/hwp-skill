@@ -61,6 +61,13 @@ function Assert-HwpInputStructure {
                         ($inlineAudited -and $rec.payload.Length -eq 4 -and [Text.Encoding]::ASCII.GetString($rec.payload) -ceq 'mkob') -or
                         ($promptAudited -and $rec.payload.Length -ge 8 -and [Text.Encoding]::ASCII.GetString($rec.payload,0,4) -ceq 'klc%' -and
                             [BitConverter]::ToUInt32($rec.payload,4) -eq 1))){
+                        if($promptAudited -and $rec.level -eq 1 -and $rec.payload.Length -ge 19 -and
+                            [Text.Encoding]::ASCII.GetString($rec.payload,0,4) -ceq 'klc%' -and
+                            $j+1 -lt $records.Count -and $records[$j+1].tagId -eq 0x42 -and $records[$j+1].level -eq 0){
+                            # The dynamic field audit already matched the unnamed
+                            # two-part legacy prompt. Do not skip the next paragraph.
+                            continue
+                        }
                         $j++
                         if($j -ge $records.Count -or $records[$j].tagId -ne 0x57 -or $records[$j].level -ne $rec.level+1){
                             throw 'Missing verified control metadata.'
@@ -502,6 +509,32 @@ function Get-HwpConversionCharSignature {
     return ($result|ConvertTo-Json -Depth 4 -Compress)
 }
 
+# HWPX stores a modern integral unit beside the exact double-scale fallback.
+# Accept odd native values only if both branches match the serialization rule.
+function Assert-HwpHalfUnit {
+    param([xml]$Style,[string]$Field,[long]$Raw,[string]$LineType='')
+    if ($Raw % 2 -eq 0) { throw 'Converted paragraph measurement differs.' }
+    $ns=[Xml.XmlNamespaceManager]::new($Style.NameTable)
+    $ns.AddNamespace('hh','http://www.hancom.co.kr/hwpml/2011/head')
+    $ns.AddNamespace('hp','http://www.hancom.co.kr/hwpml/2011/paragraph')
+    $ns.AddNamespace('hc','http://www.hancom.co.kr/hwpml/2011/core')
+    $path=if ($Field -ceq 'lineSpacing') { 'hh:lineSpacing' } else { "hh:margin/hc:$Field" }
+    $cases=$Style.DocumentElement.SelectNodes("hp:switch/hp:case[@hp:required-namespace='http://www.hancom.co.kr/hwpml/2016/HwpUnitChar']/$path",$ns)
+    $defaults=$Style.DocumentElement.SelectNodes("hp:switch/hp:default/$path",$ns)
+    if ($cases.Count -ne 1 -or $defaults.Count -ne 1) { throw 'Converted paragraph measurement has no unique unit pair.' }
+    $case=$cases[0];$default=$defaults[0]
+    $parents=if ($Field -ceq 'lineSpacing') { 2 } else { 3 }
+    $a=$case;$b=$default
+    for ($i=0;$i -lt $parents;$i++) { $a=$a.ParentNode;$b=$b.ParentNode }
+    if (![object]::ReferenceEquals($a,$b)) { throw 'Converted paragraph unit branches do not match.' }
+    if ($case.GetAttribute('unit') -cne 'HWPUNIT' -or $default.GetAttribute('unit') -cne 'HWPUNIT' -or
+        $default.GetAttribute('value') -cne [string]$Raw -or $case.GetAttribute('value') -cne [string][long][Math]::Truncate($Raw/2.0) -or
+        ($Field -ceq 'lineSpacing' -and ($LineType -cnotin @('FIXED','AT_LEAST','BETWEEN_LINES') -or
+            $case.GetAttribute('type') -cne $LineType -or $default.GetAttribute('type') -cne $LineType))) {
+        throw 'Converted paragraph measurement differs between unit branches.'
+    }
+}
+
 function Assert-HwpInputStyles {
     param($Source,$Actual,$sourceStyles,$actualStyles)
     $stylePairs=@{}
@@ -521,15 +554,22 @@ function Assert-HwpInputStyles {
             if(-not (Test-HwpConversionTextEqual (Get-HwpCachedBorderSignature $sourceStyles $s.borderFillId $true) (Get-HwpCachedBorderSignature $actualStyles $t.borderFillId $false))){throw 'Converted paragraph border differs.'}
             if($s.borderConnect -ne $t.borderConnect -or $s.borderIgnoreMargin -ne $t.borderIgnoreMargin){throw 'Converted paragraph border flags differ.'}
             foreach($side in @('left','right','top','bottom')){if($s.borderOffsets.$side.raw -ne $t.borderOffsets.$side.raw){throw 'Converted paragraph border offset differs.'}}
-            if($s.alignment -cne $t.alignment -or $s.indent.point -ne $t.indent.point){throw 'Converted paragraph alignment or indent differs.'}
-            foreach($side in @('left','right','before','after')){if($s.margins.$side.point -ne $t.margins.$side.point){throw 'Converted paragraph margin differs.'}}
+            $shapeXml=[Xml.XmlDocument]::new();$shapeXml.XmlResolver=$null;$shapeXml.LoadXml($t.properties.xml)
+            if($s.alignment -cne $t.alignment){throw 'Converted paragraph alignment or indent differs.'}
+            if($s.indent.point -ne $t.indent.point){Assert-HwpHalfUnit $shapeXml 'intent' $s.indent.raw}
+            foreach($side in @('left','right','before','after')){
+                if($s.margins.$side.point -ne $t.margins.$side.point){
+                    $field=if($side -ceq 'before'){'prev'}elseif($side -ceq 'after'){'next'}else{$side}
+                    Assert-HwpHalfUnit $shapeXml $field $s.margins.$side.raw
+                }
+            }
             $lineType=if($s.lineSpacing.type -ceq 'MINIMUM'){'AT_LEAST'}else{$s.lineSpacing.type}
             if($lineType -cnotin @('PERCENT','FIXED','BETWEEN_LINES','AT_LEAST')){throw 'Unsupported paragraph line spacing type.'}
             if($lineType -cne 'PERCENT' -and ($null -eq $s.lineSpacing.measurement -or $null -eq $t.lineSpacing.measurement)){throw 'Missing paragraph line spacing measurement.'}
             $sourceLineValue=if($lineType -ceq 'PERCENT'){$s.lineSpacing.value}else{$s.lineSpacing.measurement.point}
             $lineValue=if($lineType -ceq 'PERCENT'){$t.lineSpacing.value}else{$t.lineSpacing.measurement.point}
-            if($lineType -cne $t.lineSpacing.type -or $sourceLineValue -ne $lineValue){throw 'Converted paragraph line spacing differs.'}
-            $shapeXml=[Xml.XmlDocument]::new();$shapeXml.XmlResolver=$null;$shapeXml.LoadXml($t.properties.xml)
+            if($lineType -cne $t.lineSpacing.type -or ($lineType -ceq 'PERCENT' -and $sourceLineValue -ne $lineValue)){throw 'Converted paragraph line spacing differs.'}
+            if($sourceLineValue -ne $lineValue){Assert-HwpHalfUnit $shapeXml 'lineSpacing' $s.lineSpacing.measurement.raw $lineType}
             $fontHeight=$shapeXml.DocumentElement.GetAttribute('fontLineHeight')
             if($fontHeight -cnotin @('0','1','true','false') -or [bool]$s.fontLineHeight -ne ($fontHeight -cin @('1','true'))){throw 'Converted paragraph font line height differs.'}
             $breaks=$shapeXml.DocumentElement.SelectSingleNode('*[local-name()="breakSetting"]')
@@ -743,6 +783,9 @@ function Invoke-HwpToHwpx {
         $source=Get-HwpPortableInspection -LiteralPath $snapshot -ExpectedSha256 $sourceHash -MaximumFileBytes 104857600
         if($source.Status -notin @('PASS','PASS_WITH_WARNINGS')){throw ($source.Errors -join ' ')}
         if($source.Data.TrackedChanges){throw '변경 추적 이력의 손실을 막기 위해 이 파일의 HWPX 변환을 중단했습니다. 원본 HWP를 읽을 수 있습니다.'}
+        if (@($source.Data.Controls | Where-Object ctrlId -ceq 'form').Count) {
+            throw '입력 상자·선택 단추 등 양식 개체의 동작과 연결을 보존할 수 없어 변환을 중단했습니다. 원본의 controls에서 개체를 확인할 수 있습니다.'
+        }
         $withMaster=$false
         foreach ($section in $source.Data.Sections) {
             if ($section.masterPageCount -gt 0) {

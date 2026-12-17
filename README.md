@@ -29,7 +29,8 @@
 여러 에이전트에 설치하려면 Node.js와 npm이 필요합니다. 문서 작업에는 Windows PowerShell 5.1 또는 PowerShell 7.2 이상이 필요합니다.
 HWP→HWPX 입력 변환은 Windows x64와 macOS Intel/Apple Silicon에서 동봉 Rust 엔진을 사용합니다. Linux 입력 변환과 저장 배치 PDF 직접 출력에는 64비트 CPython 3.9 이상이 필요합니다.
 **2.13.0**에서는 HWTX 서식의 누름틀을 채우고 표나 그림 옆의 문구만 골라 수정할 수 있습니다.
-Rust 변환기 0.5.0은 HWP·HWT의 일부 누름틀, 배경 그림, 글상자, 셀 테두리와 줄바꿈을 보존합니다.
+HWPX·HWTX의 [양식 개체](skills/hwp-skill/references/authoring.md#양식-개체-값-수정)는 일반 입력란, 체크 상자, 목록 등에서 허용된 값만 수정합니다. HWP·HWT의 대화형 양식 개체는 읽기 전용입니다.
+Rust 변환기 0.5.0은 HWP·HWT의 일부 누름틀, 배경 그림, 글상자, 셀 테두리와 줄바꿈, 세로쓰기를 보존합니다.
 바탕쪽과 본문을 구분해 읽고, 확인된 원고지 양식은 칸과 테두리를 바탕쪽에 남겨 본문을 편집합니다. [지원 범위](skills/hwp-skill/references/hwp-input-conversion.md#바탕쪽과-원고지)를 확인하세요.
 [표가 잘릴 때의 처리 방법](skills/hwp-skill/references/tables.md)과 [HWPX→PDF 변환](skills/hwp-skill/references/pdf-conversion.md)을 확인하세요. 한컴에서의 실제 줄바꿈과 인쇄 결과는 달라질 수 있습니다.
 

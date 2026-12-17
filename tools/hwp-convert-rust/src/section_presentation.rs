@@ -117,7 +117,7 @@ pub(crate) fn patch_archive(
     field_count: usize,
     mark_count: usize,
     click_count: usize,
-) -> Result<(Vec<u8>, usize, bool), String> {
+) -> Result<(Vec<u8>, usize, usize, bool), String> {
     let mut c =
         cfb::CompoundFile::open(Cursor::new(source)).map_err(|_| "Invalid HWP compound file")?;
     let h = bounded(
@@ -153,6 +153,7 @@ pub(crate) fn patch_archive(
     let mut field_ids = HashSet::new();
     let mut marks = 0;
     let mut prompts = 0;
+    let mut legacy = 0;
     for (i, path) in paths {
         let raw = bounded(c.open_stream(path).map_err(|_| "Missing HWP section")?)?;
         let body = if compressed {
@@ -192,6 +193,15 @@ pub(crate) fn patch_archive(
                 .filter(|(t, b)| *t == 0x47 && crate::dynamic_fields::is_prompt(b))
                 .count();
             prompts += local_prompts;
+            legacy += records
+                .iter()
+                .filter(|(tag, b)| {
+                    *tag == 0x47
+                        && crate::dynamic_fields::is_prompt(b)
+                        && b.len() >= 21
+                        && &b[b.len() - 10..b.len() - 8] == b";\0"
+                })
+                .count();
         }
         let fields = if field_count > 0 || mark_count > 0 || local_prompts != 0 {
             crate::dynamic_fields::source(&body, &mut field_ids, &mut marks)?
@@ -211,7 +221,7 @@ pub(crate) fn patch_archive(
         return Err("Automatic field census differs".into());
     }
     if !any {
-        return Ok((candidate.to_vec(), prompts, false));
+        return Ok((candidate.to_vec(), prompts, legacy, false));
     }
     let mut zip =
         zip::ZipArchive::new(Cursor::new(candidate)).map_err(|_| "Invalid HWPX archive")?;
@@ -320,6 +330,7 @@ pub(crate) fn patch_archive(
             .map_err(|_| "Cannot finish HWPX archive")?
             .into_inner(),
         prompts,
+        legacy,
         emitted,
     ))
 }

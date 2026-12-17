@@ -219,6 +219,7 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     let has_click = click_count > 0;
     let mut click_fallbacks = 0usize;
     let mut click_drops = 0usize;
+    let mut legacy_drops = 0usize;
     let has_formula = controls.iter().any(|id| id.ctrl_id_hex == "0x25666D75");
     let has_page_number = controls.iter().any(|id| id.ctrl_id_hex == "0x70676E70");
     let has_hyperlink = controls.iter().any(|id| id.ctrl_id_hex == "0x25686C6B");
@@ -339,6 +340,16 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
                 return false;
             }
         }
+        // The decoder emits one matching grammar warning per pass for old
+        // literal prompts. Their record shape, command and count must be
+        // verified independently below, including the two warning passes.
+        if image_audit && legacy_drops < click_count.saturating_mul(2) && matches!(w,
+            ConvertOpsWarning::Convert(ConvertWarning::Hwp5(Hwp5Warning::DroppedControl {
+                 control: "clickhere", reason,
+            })) if reason == "malformed %clk CtrlHeader payload (command does not match Clickhere:set grammar); dropping press-field metadata") {
+            legacy_drops += 1;
+            return false;
+        }
         if click_fallbacks < click_count && matches!(w, ConvertOpsWarning::Convert(ConvertWarning::Hwp5(
             Hwp5Warning::ProjectionFallback { subject:"field.clickhere", reason }
         )) if reason == "click-here press-field metadata unavailable; preserving only visible text") {
@@ -403,12 +414,15 @@ fn convert(input: &Path, output: &Path, report: &Path, image_audit: bool) -> Res
     let bytes = text_audit::auto_spacing::patch_archive(&data, bytes, needs_spacing_repair)?;
     let bytes = table_placement_patch::patch_archive(&data, &bytes)?;
     let bytes = column_patch::patch_archive(&data, &bytes)?;
-    let (bytes, prompts, master_page) =
+    let (bytes, prompts, legacy, master_page) =
         section_presentation::patch_archive(&data, &bytes, field_count, mark_count, click_count)?;
     if master_page && !image_audit {
         return Err("Master pages require independent verification".into());
     }
-    if click_fallbacks != click_drops || click_fallbacks > prompts {
+    if legacy_drops != legacy * 2
+        || click_fallbacks != click_drops + legacy
+        || click_fallbacks > prompts
+    {
         return Err("Unverified click field projection".into());
     }
     let bytes = if has_header_footer {

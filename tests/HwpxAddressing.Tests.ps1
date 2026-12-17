@@ -437,3 +437,70 @@ Describe 'Bounded HWPX media and rectangular table edits' {
         Assert-AddressBlocked $source $second @(@{type='replace-image';address=$pic.address;path=$replacement;expectedSha256=$expected}) 'shared|reference'
     }
 }
+
+Describe 'HWPX interactive objects in an addressed table cell' {
+    BeforeEach {
+        $dir=Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $null=New-Item -ItemType Directory -Path $dir
+        $source=Join-Path $dir 'source.hwpx'
+        $output=Join-Path $dir 'out.hwpx'
+        New-AddressFixture $source
+        $common='enabled="1" editable="1" name="반"'
+        $edit='<hp:edit '+$common+' maxLength="3" readOnly="0" passwordChar=""><hp:formCharPr charPrIDRef="0"/><hp:text>A</hp:text></hp:edit>'
+        $item='<hp:listItem displayText="가" value="A"/><hp:listItem displayText="나" value="B"/>'
+        $controls=$edit+'<hp:checkBtn '+$common+' caption="확인" value="UNCHECKED"/>'+
+            '<hp:listBox '+$common+' selectedValue="A">'+$item+'</hp:listBox>'+
+            '<hp:comboBox '+$common+' selectedValue="A">'+$item+'</hp:comboBox>'+
+            '<hp:edit '+$common+' passwordChar="*" command="FORM_TOKEN"><hp:text>MASKED_DATA</hp:text></hp:edit>'+
+            '<hp:radioBtn '+$common+' caption="라디오" value="UNCHECKED"/><hp:btn name="단추"/><hp:scrollBar name="스크롤" value="5"/>'
+        $text=(Read-AddressXml $source).OuterXml.Replace('<hp:t>CELL00</hp:t>','<hp:t>CELL00</hp:t>'+$controls)
+        Write-AddressPart $source 'Contents/section0.xml' $text
+    }
+    It 'edits a text box, a checkbox and two lists under the same label without rewriting unrelated controls' {
+        $hash=(Get-FileHash $source).Hash
+        $inspected=Get-AddressInspection $source
+        $c=@($inspected.Controls | Where-Object ctrlId -ceq 'form')
+        $c.Count | Should Be 8
+        ($c.userDesc -join ',') | Should Be 'edit,checkBtn,listBox,comboBox,edit,radioBtn,btn,scrollBar'
+        ($inspected|ConvertTo-Json -Depth 50 -Compress) | Should Not Match 'MASKED_DATA|FORM_TOKEN'
+        $c[4].properties.masked | Should Be $true
+        $c[4].properties.hasCommand | Should Be $true
+        $c[0].displayText | Should Be 'A'
+        $c[2].displayText | Should Be '가'
+        $c[3].properties.items.Count | Should Be 2
+        $ops=@(
+            @{type='set-form-value';name='반';address=$c[0].address;expectedText='A';text='B&가'}
+            @{type='set-form-value';name='반';address=$c[1].address;expectedText='UNCHECKED';text='CHECKED'}
+            @{type='set-form-value';name='반';address=$c[2].address;expectedText='A';text='B'}
+            @{type='set-form-value';name='반';address=$c[3].address;expectedText='A';text='B'}
+        )
+        $result=Invoke-AddressEdit $source $output $ops
+        ($result.Errors -join ' ') | Should Be ''
+        $out=Get-AddressInspection $output
+        $out.Text | Should Be $inspected.Text
+        $c=@($out.Controls|Where-Object ctrlId -ceq 'form')
+        $c[0].displayText | Should Be 'B&가'
+        $c[1].properties.value | Should Be 'CHECKED'
+        $c[2].displayText | Should Be '나'
+        $c[3].properties.value | Should Be 'B'
+        (Read-AddressXml $output).OuterXml | Should Match 'MASKED_DATA'
+        (Get-FileHash $source).Hash | Should Be $hash
+    }
+    It 'does not change masked fields, sibling radio state, mismatched or out-of-range values' {
+        $c=@((Get-AddressInspection $source).Controls | Where-Object ctrlId -ceq 'form')
+        foreach ($v in @(@(0,'A','LONG'),@(0,'Z','B'),@(1,'UNCHECKED','1'),@(2,'A','C'),@(4,'','B'),@(5,'UNCHECKED','CHECKED'))) {
+            $op=@{type='set-form-value';address=$c[$v[0]].address;name='반';expectedText=$v[1];text=$v[2]}
+            Assert-AddressBlocked $source $output @($op)
+        }
+    }
+    It 'honors read-only, numeric-only, disabled, protected and bound inputs' {
+        foreach ($flag in @('command="binding"','numOnly="1"','lock="1"','protect="1"','readOnly="1"','enabled="0"','editable="0"','passwordChar="#"')) {
+            $changed=$text.Replace($edit,('<hp:edit name="반" '+$flag+' '+$(if($flag -notmatch '^enabled'){'enabled="1" '})+
+                $(if($flag -notmatch '^editable'){'editable="1" '})+'><hp:text>A</hp:text></hp:edit>'))
+            Write-AddressPart $source 'Contents/section0.xml' $changed
+            $c=@((Get-AddressInspection $source).Controls | Where-Object ctrlId -ceq 'form')
+            $op=@{type='set-form-value';address=$c[0].address;name='반';expectedText='A';text='B'}
+            Assert-AddressBlocked $source $output @($op)
+        }
+    }
+}

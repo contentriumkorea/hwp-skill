@@ -1059,7 +1059,9 @@ function Resolve-ScopedAddress {
         $node = $children[$index]
     }
     if ($node.NamespaceURI -cne $script:ScopedHp -or $node.LocalName -cne $Kind) { throw 'address.path resolves to the wrong node kind.' }
-    if ($Kind -ceq 'fieldBegin') {
+    if ($Kind -cin @('edit','checkBtn','comboBox','listBox')) {
+        Assert-ScopedEditContext $node.ParentNode
+    } elseif ($Kind -ceq 'fieldBegin') {
         if ($node.ParentNode.LocalName -cne 'ctrl') { throw 'Field must belong to hp:ctrl.' }
         Assert-ScopedEditContext $node.ParentNode
     } else {
@@ -1128,6 +1130,7 @@ function Get-ScopedSteps {
             'replace-run-text' { @('type','sectionIndex','paragraphIndex','runIndex','text','expectedText') }
             'replace-text-part' { @('type','address','partIndex','text','expectedText') }
             'fill-click-here' { @('type','address','name','text','expectedText') }
+            'set-form-value' { @('type','address','name','text','expectedText') }
             'set-run-style' { @('type','sectionIndex','paragraphIndex','runIndex','charPrIDRef') }
             'set-paragraph-style' { @('type','sectionIndex','paragraphIndex','paraPrIDRef') }
             'set-run-format' { @('type','sectionIndex','paragraphIndex','runIndex','textStyle') }
@@ -1177,6 +1180,13 @@ function Get-ScopedSteps {
             $kind = if ($type -cin @('merge-cells','split-cell','insert-table-row','insert-table-column','delete-table-row','delete-table-column','set-table-format','calculate-table','sort-table-rows')) {'tbl'}
                 elseif ($type -ceq 'replace-image') {'pic'}
                 elseif ($type -ceq 'fill-click-here') {'fieldBegin'}
+                elseif ($type -ceq 'set-form-value') {
+                    $formAddress=ConvertTo-ScopedMap $op['address'] 'address'
+                    if ($formAddress['kind'] -isnot [string] -or $formAddress['kind'] -cnotin @('edit','checkBtn','comboBox','listBox')) {
+                        throw 'Unsupported interactive form type.'
+                    }
+                    $formAddress['kind']
+                }
                 elseif ($type -ceq 'set-object-format') {
                     $objectAddress=ConvertTo-ScopedMap $op['address'] 'address'
                     if(-not $objectAddress.ContainsKey('kind') -or $objectAddress['kind'] -isnot [string] -or $objectAddress['kind'] -cnotin @('pic','rect','ellipse','line')){throw 'Object address must select pic, rect, ellipse or line.'}
@@ -1200,7 +1210,16 @@ function Get-ScopedSteps {
         $binary = $null
         if (!$fieldsByPart.ContainsKey($part)) { $fieldsByPart[$part]=Get-ScopedFieldIndex $xml $ns }
         $fieldIndex=$fieldsByPart[$part]
-        if ($type -cin @('fill-click-here','replace-text-part')) {
+        if ($type -ceq 'set-form-value') {
+            Assert-ScopedFormStrings $op $location
+            $replacementCharacters += $op['text'].Length
+            if ($replacementCharacters -gt 16MB) { throw 'Cumulative replacement text exceeds 16 MiB characters.' }
+            $formTarget=Get-ScopedFormValueTarget $addressTarget $op $fieldIndex
+            $target=$formTarget.Target
+            $attribute=$formTarget.Attribute
+            $value=$op['text']
+            $paragraph=$addressTarget.ParentNode.ParentNode
+        } elseif ($type -cin @('fill-click-here','replace-text-part')) {
             Assert-ScopedFormStrings $op $location
             $replacementCharacters += $op['text'].Length
             if ($replacementCharacters -gt 16MB) { throw 'Cumulative replacement text exceeds 16 MiB characters.' }
@@ -1473,6 +1492,8 @@ function Invoke-HwpxScopedEdit {
     replace-run-text requires exact expectedText.
     replace-text-part targets an inspected run and its zero-based literal partIndex.
     fill-click-here takes a fieldBegin address, name, expectedText and text.
+    set-form-value takes a plain edit, checkBtn, comboBox or listBox address
+    with its exact name, expectedText and new text or stored option value.
     set-run-style and set-paragraph-style reference existing header IDs. set-run-format/textStyle
     and set-paragraph-format/paragraphStyle clone the original resource to a new,
     unique ID without modifying other consumers. Font names are registered per
