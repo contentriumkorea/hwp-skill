@@ -115,12 +115,22 @@ function ConvertFrom-HwpPortableTablePayload {
             throw [IO.InvalidDataException]::new("$SectionName 표 유효 영역 데이터가 중간에서 끝났습니다.")
         }
         for ($zoneIndex = 0; $zoneIndex -lt $zoneCount; $zoneIndex++) {
+            $a=[int][BitConverter]::ToUInt16($Bytes,$cursor)
+            $b=[int][BitConverter]::ToUInt16($Bytes,$cursor+2)
+            $c=[int][BitConverter]::ToUInt16($Bytes,$cursor+4)
+            $d=[int][BitConverter]::ToUInt16($Bytes,$cursor+6)
+            $columnFirst=$c -lt $columnCount -and $d -lt $rowCount
+            $rowFirst=$c -lt $rowCount -and $d -lt $columnCount
+            $swap=$rowFirst -and -not $columnFirst
+            $verified=($rowFirst -or $columnFirst) -and $a -le $c -and $b -le $d -and
+                (-not ($rowFirst -and $columnFirst) -or ($a -eq $b -and $c -eq $d))
             $validZones.Add([pscustomobject][ordered]@{
                 index = $zoneIndex
-                startColumnAddress = [int][BitConverter]::ToUInt16($Bytes, $cursor)
-                startRowAddress = [int][BitConverter]::ToUInt16($Bytes, $cursor + 2)
-                endColumnAddress = [int][BitConverter]::ToUInt16($Bytes, $cursor + 4)
-                endRowAddress = [int][BitConverter]::ToUInt16($Bytes, $cursor + 6)
+                coordinatesVerified = $verified
+                startColumnAddress = if ($swap) { $b } else { $a }
+                startRowAddress = if ($swap) { $a } else { $b }
+                endColumnAddress = if ($swap) { $d } else { $c }
+                endRowAddress = if ($swap) { $c } else { $d }
                 borderFillId = [int][BitConverter]::ToUInt16($Bytes, $cursor + 8)
             })
             $cursor += 10
@@ -291,6 +301,7 @@ function Complete-HwpPortableTableContext {
             textDirection = $textDirection
             lineWrapCode = [int]$cellContext.LineWrapCode
             lineWrap = $lineWrap
+            hwpxLineWrap = @('BREAK','SQUEEZE','KEEP','RESERVED')[[int]$cellContext.LineWrapCode]
             verticalAlignmentCode = [int]$cellContext.VerticalAlignmentCode
             verticalAlignment = $verticalAlignment
         })
@@ -884,8 +895,17 @@ function Get-HwpPortableInspection {
         )
         $warnings += @($structureWarnings)
         $warnings += @($binaryAssets.Warnings)
+        $trackedChanges = ($properties -band 0x4000) -ne 0 -or $docInfo.revisionRecordCount -gt 0
+        if ($trackedChanges) {
+            $warnings += '변경 추적 정보가 있습니다. 읽은 본문은 저장된 본문 스트림 기준이며, 변경 이력과 삭제 전 문구를 모두 표시하지 않습니다. 이력 손실을 막기 위해 HWPX 변환을 지원하지 않습니다.'
+        }
+        if ($compoundSession.HasLegacyHwpPadding) {
+            $warnings += '구형 HWP의 비표준 FAT 끝 표시와 빈 패딩을 확인했습니다. 원본은 변경하지 않고 검증한 스트림만 읽었습니다.'
+        }
         New-HwpResult -Status PASS_WITH_WARNINGS -Command inspect-hwp-portable -Data ([pscustomobject]@{
             Path = $resolvedPath
+            LegacyHwpPadding = [bool]$compoundSession.HasLegacyHwpPadding
+            TrackedChanges = [bool]$trackedChanges
             Version = $version
             Compressed = $compressed
             Text = $paragraphs -join "`r`n"

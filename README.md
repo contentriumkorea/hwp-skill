@@ -28,7 +28,9 @@
 
 여러 에이전트에 설치하려면 Node.js와 npm이 필요합니다. 문서 작업에는 Windows PowerShell 5.1 또는 PowerShell 7.2 이상이 필요합니다.
 HWP→HWPX 입력 변환은 Windows x64와 macOS Intel/Apple Silicon에서 동봉 Rust 엔진을 사용합니다. Linux 입력 변환과 저장 배치 PDF 직접 출력에는 64비트 CPython 3.9 이상이 필요합니다.
-2.12.2는 지원하는 텍스트 머리말·꼬리말의 위치와 쪽 범위, 영역 크기를 HWPX에 보존하고 대조합니다. HWP 자동 간격도 보존하며, 미검증 문서 속성은 차단합니다. Windows x64와 Mac Intel·Apple Silicon용 Rust 입력 변환기와 [HWPX→PDF 변환](skills/hwp-skill/references/pdf-conversion.md)을 동봉하며, 한컴 동일 조판을 보증하지 않습니다.
+**2.13.0**에서는 HWTX 서식의 누름틀을 채우고 표나 그림 옆의 문구만 골라 수정할 수 있습니다.
+Rust 변환기 0.5.0은 HWP·HWT의 일부 누름틀, 배경 그림, 글상자, 셀 테두리와 줄바꿈을 보존합니다.
+[표가 잘릴 때의 처리 방법](skills/hwp-skill/references/tables.md)과 [HWPX→PDF 변환](skills/hwp-skill/references/pdf-conversion.md)을 확인하세요. 한컴에서의 실제 줄바꿈과 인쇄 결과는 달라질 수 있습니다.
 
 ```sh
 npx skills@latest add contentriumkorea/hwp-skill --skill hwp-skill --global --agent '*' --copy --yes
@@ -47,7 +49,7 @@ npx skills@latest add contentriumkorea/hwp-skill --skill hwp-skill --global --ag
 | 01 · READ | 02 · WRITE | 03 · CHECK |
 | :--- | :--- | :--- |
 | **문서의 내용을 읽습니다** | **별도 결과로 작업합니다** | **결과와 한계를 확인합니다** |
-| 보호되지 않은 HWP 5.x·HWT는 한컴 없이, HWPX는 직접 읽어 본문·표 구조를 확인합니다. | HWPX 문서를 새로 작성하거나 기존 HWPX의 내용·표·이미지·서식을 수정합니다. | 구조 검사와 근사 미리보기를 제공하며, 실제 한컴 조판과 구분합니다. |
+| 보호되지 않은 HWP 5.x·HWT와 HWPX·HWTX를 한컴 없이 읽어 본문·표 구조를 확인합니다. | HWPX 문서를 새로 작성하거나 기존 HWPX의 내용·표·이미지·서식을 수정합니다. | 구조 검사와 근사 미리보기를 제공하며, 실제 한컴 조판과 구분합니다. |
 
 ## 사용 모습
 
@@ -65,6 +67,8 @@ npx skills@latest add contentriumkorea/hwp-skill --skill hwp-skill --global --ag
 ```text
 이 HWP 파일의 본문과 표 구조를 읽어줘.
 이 HWPX 보고서에서 담당자 이름을 바꾸고 원본과 별도 파일로 저장해줘.
+이 HWTX 신청서의 누름틀에 입력하고 표와 글꼴을 유지한 HWPX를 만들어줘.
+이 HWP의 긴 표가 다음 쪽으로 이어지게 하고 너비는 본문 안에 맞춰줘.
 회의 내용을 정리해서 표가 포함된 새 HWPX 회의록을 만들어줘.
 이 HWPX를 PDF로 변환하고 원본과 변환 결과를 확인해줘.
 ```
@@ -84,10 +88,10 @@ npx skills@latest add contentriumkorea/hwp-skill --skill hwp-skill --global --ag
 
 [플러그인 설치·수동 설치·업데이트 절차 →](USAGE.md#설치)
 
-**2.8.0 내장 입력 변환**은 HWP/HWT를 원본과 별도의 HWPX 작업본으로 바꾼 뒤
+**내장 입력 변환**은 HWP/HWT를 원본과 별도의 HWPX 작업본으로 바꾼 뒤
 편집하는 오프라인 경로입니다. [실행 환경과 현재 차단 범위](skills/hwp-skill/references/hwp-input-conversion.md)를 확인하세요.
 
-**2.7.1 표 잘림·작성 영역 검사 개선**은 [표 통합 제어 안내](skills/hwp-skill/references/tables.md)를
+**표 잘림·작성 영역 검사 개선**은 [표 통합 제어 안내](skills/hwp-skill/references/tables.md)를
 참고하세요. 긴 셀의 쪽 나눔 설정과 표·중첩 표의 경계 검사를 보강했습니다.
 셀 간격이 있는 병합되지 않은 표는 저장된 크기와 간격이 일치할 때 경계를 검사합니다. 간격이 있는 표의 구조 편집은 별도 검증 전까지 제한됩니다.
 실제 한컴 조판·인쇄 검증과는 구분합니다. 문단 이동·명명 스타일 적용/복제·셀 대각선은
@@ -116,7 +120,7 @@ $hwp-skill 이 HWPX 보고서의 담당자와 날짜를 수정해줘.
 ## 적용 범위와 제한
 
 - **HWP/HWT:** 보호되지 않은 HWP 5.x 읽기와 검증된 HWPX 작업본으로의 입력 변환을 한컴 없이 지원합니다. 입력 변환의 필드·그림·복잡 서식 제한은 [내장 변환 안내](skills/hwp-skill/references/hwp-input-conversion.md)를 확인하세요. 원본 HWP는 직접 편집하지 않습니다.
-- **HWPX:** 한컴 설치 없이 읽기·작성·수정·구조 검사가 가능합니다.
+- **HWPX·HWTX** 파일을 한컴 없이 읽고 편집해 새 HWPX로 저장합니다. [양식 편집 방법과 제한](skills/hwp-skill/references/authoring.md#양식의-입력칸과-부분-수정)을 참조하세요.
 - **HWP 최종 출력:** 별도 격리 변환기가 필요하며 기본 배포에는 없습니다. HWPX의 확장자만 바꿔 HWP로 제공하지 않습니다. 이미지 포함 HWP 출력에는 추가 제한이 있습니다.
 - **PDF 변환·미리보기:** 지원하는 저장 배치는 직접 PDF로 출력하고, 새 작성·수정 문서는 Windows의 지원 브라우저로 창 없이 근사 재배치합니다. 미지원 내용은 누락시키지 않고 차단하며, 한컴 실제 조판과 동일함을 보장하지 않습니다.
 - **실행 환경:** Windows·macOS·Linux의 지원 PowerShell 환경에서 사용합니다. Linux·macOS에서 새 이미지 삽입에는 Python 3와 Pillow가 필요합니다.

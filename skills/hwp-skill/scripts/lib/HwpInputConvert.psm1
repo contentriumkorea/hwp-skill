@@ -10,30 +10,35 @@ function Test-HwpConversionTextEqual {
 }
 
 function Assert-HwpInputRecordSubset {
-    param($Records,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[switch]$AuditedColumns,[switch]$AuditedHeaderFooter)
+    param($Records,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[switch]$AuditedColumns,[switch]$AuditedHeaderFooter,[switch]$AuditedSectionOptions,[switch]$AuditedLines,[switch]$AuditedDynamicFields,[switch]$AuditedInlineMarks,[switch]$AuditedClickPrompts,[switch]$AuditedRectangles)
     foreach($record in $Records){
         $allowed=@(0x42,0x43,0x44,0x45,0x47,0x48,0x49,0x4A,0x4B,0x4D)
         if($AuditedImages){$allowed+=@(0x4C,0x55)}
+        if($AuditedLines){$allowed+=@(0x4C,0x4E)}
+        if($AuditedRectangles){$allowed+=@(0x4C,0x4F)}
         if($AuditedClickFields){$allowed+=0x57}
         if($record.tagId -notin $allowed){throw 'Source record has no independent conversion preservation check.'}
         if($record.tagId -eq 0x47){
-            if($record.payload.Length -lt 8){throw 'Source control header is truncated.'}
+            if($record.payload.Length -lt 8 -and !($AuditedInlineMarks -and $record.payload.Length -eq 4 -and
+                [Text.Encoding]::ASCII.GetString($record.payload) -ceq 'mkob')){throw 'Source control header is truncated.'}
             $id=[Text.Encoding]::ASCII.GetString($record.payload,0,4)
-            $allowedIds=@('dces','dloc',' lbt');if($AuditedImages){$allowedIds+=' osg'}
-            if($AuditedClickFields){$allowedIds+='klc%'}
+            $allowedIds=@('dces','dloc',' lbt');if($AuditedImages -or $AuditedLines -or $AuditedRectangles){$allowedIds+=' osg'}
+            if($AuditedInlineMarks){$allowedIds+=@('spct','tudt','mxdi','mkob','onta')}
+            if($AuditedDynamicFields){$allowedIds+=@('rsu%','tdd%','etd%')}
+            if($AuditedClickFields -or $AuditedClickPrompts){$allowedIds+='klc%'}
             if($AuditedFormulaFields){$allowedIds+='umf%'}
             if($AuditedPageNumber){$allowedIds+='pngp'}
             if($AuditedHyperlinks){$allowedIds+='klh%'}
             if($AuditedHeaderFooter){$allowedIds+=@('daeh','toof')}
             if($id -cnotin $allowedIds){throw 'Source control needs independent correspondence before conversion.'}
             if($id -ceq 'dloc' -and -not $AuditedColumns -and (([BitConverter]::ToUInt16($record.payload,4) -shr 2) -band 0xFF) -ne 1){throw 'Multi-column source conversion is not independently verified.'}
-            if($id -ceq 'dces' -and [BitConverter]::ToUInt32($record.payload,4) -ne 0){throw 'Advanced source section flags are not independently verified.'}
+            if($id -ceq 'dces' -and [BitConverter]::ToUInt32($record.payload,4) -ne 0 -and -not $AuditedSectionOptions){throw 'Advanced source section flags are not independently verified.'}
         }
     }
 }
 
 function Assert-HwpInputStructure {
-    param([string]$Path,$Source,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[switch]$AuditedHeaderFooter,[hashtable]$AuditedSectionPresentations,[hashtable]$AuditedColumns)
+    param([string]$Path,$Source,[switch]$AuditedImages,[switch]$AuditedClickFields,[switch]$AuditedFormulaFields,[switch]$AuditedPageNumber,[switch]$AuditedHyperlinks,[switch]$AuditedHeaderFooter,[hashtable]$AuditedSectionPresentations,[hashtable]$AuditedColumns,[hashtable]$LineSections,[hashtable]$DynamicSections,[hashtable]$InlineSections,[hashtable]$PromptSections,[hashtable]$RectangleSections)
     $session=[Contentrium.HwpSkill.CompoundFileReader]::Open($Path)
     try{
         foreach($section in $Source.Sections){
@@ -45,8 +50,27 @@ function Assert-HwpInputStructure {
                 if($indexes.Count -ne 1){throw 'Section presentation audit no longer matches source.'}
                 $records=@(for($i=0;$i -lt $records.Count;$i++){if($i -ne $indexes[0]){$records[$i]}})
             }
+            $inlineAudited=$null -ne $InlineSections -and $InlineSections.ContainsKey([string]$section.name)
+            $promptAudited=$null -ne $PromptSections -and $PromptSections.ContainsKey([string]$section.name)
+            if($inlineAudited -or $promptAudited){
+                # Only verified bookmark and prompt records consume their own name metadata.
+                $records=@(for($j=0;$j -lt $records.Count;$j++){
+                    $rec=$records[$j]
+                    $rec
+                    if($rec.tagId -eq 0x47 -and (
+                        ($inlineAudited -and $rec.payload.Length -eq 4 -and [Text.Encoding]::ASCII.GetString($rec.payload) -ceq 'mkob') -or
+                        ($promptAudited -and $rec.payload.Length -ge 8 -and [Text.Encoding]::ASCII.GetString($rec.payload,0,4) -ceq 'klc%' -and
+                            [BitConverter]::ToUInt32($rec.payload,4) -eq 1))){
+                        $j++
+                        if($j -ge $records.Count -or $records[$j].tagId -ne 0x57 -or $records[$j].level -ne $rec.level+1){
+                            throw 'Missing verified control metadata.'
+                        }
+                    }
+                })
+            }
             $columnAudited=$null -ne $AuditedColumns -and $AuditedColumns.ContainsKey([string]$section.name) -and $AuditedColumns[[string]$section.name]
-            Assert-HwpInputRecordSubset $records -AuditedImages:$AuditedImages -AuditedClickFields:$AuditedClickFields -AuditedFormulaFields:$AuditedFormulaFields -AuditedPageNumber:$AuditedPageNumber -AuditedHyperlinks:$AuditedHyperlinks -AuditedColumns:$columnAudited -AuditedHeaderFooter:$AuditedHeaderFooter
+            $optionsAudited=$null -ne $AuditedSectionPresentations -and $AuditedSectionPresentations.ContainsKey([string]$section.name)
+            Assert-HwpInputRecordSubset $records -AuditedImages:$AuditedImages -AuditedClickFields:$AuditedClickFields -AuditedFormulaFields:$AuditedFormulaFields -AuditedPageNumber:$AuditedPageNumber -AuditedHyperlinks:$AuditedHyperlinks -AuditedColumns:$columnAudited -AuditedHeaderFooter:$AuditedHeaderFooter -AuditedSectionOptions:$optionsAudited -AuditedInlineMarks:$inlineAudited -AuditedClickPrompts:$promptAudited -AuditedDynamicFields:($null -ne $DynamicSections -and $DynamicSections.ContainsKey([string]$section.name)) -AuditedRectangles:($null -ne $RectangleSections -and $RectangleSections.ContainsKey([string]$section.name)) -AuditedLines:($null -ne $LineSections -and $LineSections.ContainsKey([string]$section.name))
         }
     }finally{$session.Dispose()}
 }
@@ -82,25 +106,58 @@ function Assert-HwpConversionPath {
 }
 
 function Assert-HwpConvertedTableBounds {
-    param([string]$Path)
+    param([string]$Path,[string]$FitCandidateSha256,[ref]$FitResult,[switch]$SplitTallTables,[switch]$FitWideTables)
     $scoped=Import-Module (Join-Path $PSScriptRoot 'HwpHwpxScopedEdit.psm1') -PassThru -ErrorAction Stop
     & $scoped {
-        param($file)
-        $stream=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        param($file,$expected,$fit,$splitTall,$fitWide)
+        # Only the already audited private worker candidate may be adjusted.
+        # A normal bounds check (including every edit) stays read-only.
+        $canFit=($expected -cmatch '^[0-9a-f]{64}$' -and $null -ne $fit)
+        $access=if($canFit){[IO.FileAccess]::ReadWrite}else{[IO.FileAccess]::Read}
+        $stream=[IO.File]::Open($file,[IO.FileMode]::Open,$access,[IO.FileShare]::None)
         try{
+            if($canFit -and (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected){throw 'HWPX candidate changed before checking table margins.'}
             $package=Read-ScopedPackage $stream
             $smallMarginOverflows=0
+            $changed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $adjusted=0;$ordinal=-1;$resized=@{}
+            $splits=[Collections.Generic.List[int]]::new()
             foreach($part in $package.Sections){
                 $ns=New-ScopedNamespaces $package.Xml[$part]
                 foreach($table in $package.Xml[$part].SelectNodes('//hp:tbl',$ns)){
-                    $overflow=$false
-                    Assert-ScopedTableBounds $table $package -AllowTinyOuterMarginOverflow -OverflowObserved ([ref]$overflow)
+                    $ordinal++;$overflow=$false;$fitted=$false;$split=$false;$widthChange=$null
+                    Assert-ScopedTableBounds $table $package -AllowTinyOuterMarginOverflow -OverflowObserved ([ref]$overflow) -FitImportedInlineMargins:$canFit -MarginsAdjusted ([ref]$fitted) -SplitTallTables:$splitTall -SplitApplied ([ref]$split) -FitWideTables:$fitWide -WidthChange ([ref]$widthChange)
+                    if($null -ne $widthChange){$resized[$ordinal]=$widthChange;$null=$changed.Add($part)}
+                    if($split){$splits.Add($ordinal);$null=$changed.Add($part)}
                     if($overflow){$smallMarginOverflows++}
+                    if($fitted){$adjusted++;$null=$changed.Add($part)}
                 }
+            }
+            if($changed.Count -gt 0){
+                $stream.Position=0
+                $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Update,$true)
+                try{
+                    foreach($part in $changed){
+                        $bytes=ConvertTo-ScopedXmlBytes $package.Xml[$part]
+                        if($bytes.Length -gt 16MB){throw 'Adjusted section exceeds 16 MiB.'}
+                        $package.Parts[$part].Bytes=$bytes
+                        $output=$zip.GetEntry($part).Open()
+                        try{$output.SetLength(0);$output.Write($bytes,0,$bytes.Length)}finally{$output.Dispose()}
+                    }
+                }finally{$zip.Dispose()}
+                $stream.Flush($true)
+                $verified=Read-ScopedPackage $stream
+                if($verified.Parts.Count -ne $package.Parts.Count){throw 'Adjusted package part count differs.'}
+                foreach($part in $package.Order){
+                    if(-not $verified.Parts.ContainsKey($part) -or
+                       (Get-ScopedBytesHash $package.Parts[$part].Bytes) -cne (Get-ScopedBytesHash $verified.Parts[$part].Bytes)){throw 'Reopened adjusted payload differs.'}
+                }
+                $stream.Position=0
+                $fit.Value=[pscustomobject]@{Count=$adjusted;Splits=$splits.ToArray();Resized=$resized;Sha256=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()}
             }
             return $smallMarginOverflows
         }finally{$stream.Dispose()}
-    } $Path
+    } $Path $FitCandidateSha256 $FitResult $SplitTallTables.IsPresent $FitWideTables.IsPresent
 }
 
 # HwpForge's Python wheel materializes inherited padding as explicit padding.
@@ -167,7 +224,7 @@ function Repair-HwpPythonCellMarginInheritance {
 }
 
 function Assert-HwpInputConversionContent {
-    param($Source,$Actual,[switch]$AuditedImages)
+    param($Source,$Actual,[switch]$AuditedImages,[int[]]$SplitIndexes=@(),[hashtable]$Resized=@{})
     if($Actual.Status -notin @('PASS','PASS_WITH_WARNINGS') -or $Actual.DetectedKind -cne 'HWPX-ZIP'){
         throw 'Converted package is not readable HWPX.'
     }
@@ -177,13 +234,17 @@ function Assert-HwpInputConversionContent {
             throw "Converted paragraph $i text differs from the HWP source."
         }
     }
-    Assert-HwpInputStyles $Source $Actual
+    # All indexes live for one comparison only. A second pass after a
+    # layout repair always checks the reopened document from scratch.
+    $sourceStyles=New-HwpConversionIndexes $Source.Resources
+    $actualStyles=New-HwpConversionIndexes $Actual.Resources
+    Assert-HwpInputStyles $Source $Actual $sourceStyles $actualStyles
     if(@($Source.Sections).Count -ne @($Actual.Sections).Count){throw 'Converted section count differs.'}
     for($i=0;$i -lt @($Source.Sections).Count;$i++){
         $a=@($Source.Sections[$i].pageDefinitions);$b=@($Actual.Sections[$i].pageDefinitions)
         if($a.Count -ne 1 -or $b.Count -ne 1){throw 'Conversion requires one unambiguous page definition per section.'}
         if($a[0].orientation -cne $b[0].orientation -or $a[0].width.raw -ne $b[0].width.raw -or $a[0].height.raw -ne $b[0].height.raw){throw 'Converted page dimensions or orientation differ.'}
-        if($a[0].bindingMethodCode -ne 0 -or $b[0].gutterType -cne 'LEFT_ONLY'){throw 'Advanced page binding is not independently verified for conversion.'}
+        if($a[0].bindingMethodCode -notin @(0,1) -or $b[0].gutterType -cne @('LEFT_ONLY','LEFT_RIGHT')[[int]$a[0].bindingMethodCode]){throw 'Converted page binding differs or is unsupported.'}
         foreach($side in @('left','right','top','bottom','header','footer','gutter')){
             if($a[0].margins.$side.raw -ne $b[0].margins.$side.raw){throw "Converted page $side margin differs."}
         }
@@ -193,18 +254,47 @@ function Assert-HwpInputConversionContent {
         $a=$Source.Tables[$i];$b=$Actual.Tables[$i]
         if($a.rowCount -ne $b.rowCount -or $a.columnCount -ne $b.columnCount -or @($a.cells).Count -ne @($b.cells).Count){throw 'Converted table dimensions differ.'}
         if($a.cellSpacing -ne $b.cellSpacing){throw 'Converted table cell spacing differs.'}
-        if($a.properties.pageBreak -cne $b.properties.pageBreak -or $a.properties.repeatHeader -ne $b.properties.repeatHeader){throw 'Converted table page splitting or header repetition differs.'}
-        if(@($a.validZones).Count -gt 0){throw 'Table valid-zone styling is not independently verified for conversion.'}
+        $expectedBreak=$a.properties.pageBreak
+        if($SplitIndexes -contains $i){
+            if($b.properties.treatAsChar -ne $false){throw 'Split working table is still inline.'}
+            $expectedBreak='CELL'
+        }
+        if($expectedBreak -cne $b.properties.pageBreak -or $a.properties.repeatHeader -ne $b.properties.repeatHeader){throw 'Converted table page splitting or header repetition differs.'}
+        if(@($a.validZones).Count -ne @($b.validZones).Count){throw 'Converted table zone count differs.'}
+        for($zi=0;$zi -lt @($a.validZones).Count;$zi++){
+            $zone=$a.validZones[$zi];$other=$b.validZones[$zi]
+            if(-not $zone.coordinatesVerified -or $zone.borderFillId -lt 1){throw 'Unverified table zone coordinates or fill.'}
+            foreach($key in @('startColumnAddress','startRowAddress','endColumnAddress','endRowAddress','borderFillId')){
+                if($zone.$key -ne $other.$key){throw 'Converted table zone range or border ID differs.'}
+            }
+            if(-not (Test-HwpConversionTextEqual (Get-HwpCachedBorderSignature $sourceStyles $zone.borderFillId $true) (Get-HwpCachedBorderSignature $actualStyles $other.borderFillId $false))){throw 'Converted table zone border differs.'}
+        }
         foreach($side in @('left','right','top','bottom')){if($a.innerMargins.$side -ne $b.innerMargins.$side){throw 'Converted table inner margin differs.'}}
-        if(-not (Test-HwpConversionTextEqual (Get-HwpConversionBorderSignature $Source.Resources.borderFills $a.borderFillId $true) (Get-HwpConversionBorderSignature $Actual.Resources.borderFills $b.borderFillId $false))){throw 'Converted table border differs.'}
+        if(-not (Test-HwpConversionTextEqual (Get-HwpCachedBorderSignature $sourceStyles $a.borderFillId $true) (Get-HwpCachedBorderSignature $actualStyles $b.borderFillId $false))){throw 'Converted table border differs.'}
+        $byCell=@{}
+        foreach($candidateCell in $b.cells){
+            $key="$($candidateCell.rowAddress),$($candidateCell.columnAddress)"
+            if($byCell.ContainsKey($key)){throw 'Converted table cell address is missing or ambiguous.'}
+            $byCell[$key]=$candidateCell
+        }
         foreach($cell in $a.cells){
-            $matches=@($b.cells|Where-Object {$_.rowAddress -eq $cell.rowAddress -and $_.columnAddress -eq $cell.columnAddress})
-            if($matches.Count -ne 1){throw 'Converted table cell address is missing or ambiguous.'}
-            $found=$matches[0]
-            foreach($name in @('rowSpan','columnSpan','width','height')){if($cell.$name -ne $found.$name){throw "Converted table cell $name differs."}}
+            $key="$($cell.rowAddress),$($cell.columnAddress)"
+            $found=$byCell[$key]
+            if($null -eq $found){throw 'Converted table cell address is missing or ambiguous.'}
+            $byCell.Remove($key)
+            foreach($name in @('rowSpan','columnSpan','height')){if($cell.$name -ne $found.$name){throw "Converted table cell $name differs."}}
+            $expectedWidth=$cell.width
+            if($Resized.ContainsKey($i)){
+                $change=$Resized[$i];$edges=$change.ColumnEdges;$first=[int]$cell.columnAddress;$last=$first+[int]$cell.columnSpan
+                if($edges.Count -ne $a.columnCount+1 -or $first -lt 0 -or $last -ge $edges.Count -or $first -ge $last -or
+                   $edges[0] -ne 0 -or $edges[-1] -ne $change.Width -or $change.OriginalWidth -le $change.Width){throw 'Fitted column boundaries differ.'}
+                $expectedWidth=$edges[$last]-$edges[$first]
+            }
+            if($expectedWidth -ne $found.width){throw 'Converted table cell width differs.'}
             if(-not (Test-HwpConversionTextEqual $cell.text $found.text)){throw 'Converted table cell text differs.'}
-            if($cell.lineWrapCode -ne 0){throw 'Advanced native cell wrapping is not independently verified.'}
-            if($cell.verticalAlignment -cne $found.verticalAlignment -or $cell.textDirection -cne $found.textDirection -or $found.lineWrap -cne 'BREAK'){throw 'Converted cell alignment, direction or wrapping differs.'}
+            if($cell.lineWrapCode -notin @(0,1,2)){throw 'Unsupported native cell wrapping.'}
+            $expectedWrap=@('BREAK','SQUEEZE','KEEP')[[int]$cell.lineWrapCode]
+            if($cell.verticalAlignment -cne $found.verticalAlignment -or $cell.textDirection -cne $found.textDirection -or $found.lineWrap -cne $expectedWrap){throw 'Converted cell alignment, direction or wrapping differs.'}
             foreach($flag in @('hasMargin','protect','header','editable','dirty')){
                 if([bool]$cell.$flag -ne [bool]$found.$flag){throw "Converted table cell $flag flag differs."}
             }
@@ -212,7 +302,7 @@ function Assert-HwpInputConversionContent {
                 $expected=if($cell.hasMargin){$cell.margins.$side}else{$a.innerMargins.$side}
                 if($expected -ne $found.margins.$side){throw 'Converted effective table cell margin differs.'}
             }
-            if(-not (Test-HwpConversionTextEqual (Get-HwpConversionBorderSignature $Source.Resources.borderFills $cell.borderFillId $true) (Get-HwpConversionBorderSignature $Actual.Resources.borderFills $found.borderFillId $false))){throw 'Converted table cell border differs.'}
+            if(-not (Test-HwpConversionTextEqual (Get-HwpCachedBorderSignature $sourceStyles $cell.borderFillId $true) (Get-HwpCachedBorderSignature $actualStyles $found.borderFillId $false))){throw 'Converted table cell border differs.'}
         }
     }
     # A hash inventory alone cannot prove source picture-to-asset correspondence.
@@ -227,11 +317,26 @@ function Get-HwpConversionBorderSignature {
     param($Resources,[long]$Id,[bool]$Native)
     if($Id -eq 0){return 'NONE'}
     $shape=Get-HwpConversionResource $Resources $Id
-    if($Native -and ($shape.slashCode -ne 0 -or $shape.backSlashCode -ne 0)){throw 'HWP diagonal borders require further verified conversion mapping.'}
     $sig=[ordered]@{threeD=[bool]$shape.threeD;shadow=[bool]$shape.shadow;center=[bool]$shape.centerLine}
     $empty=-not ($shape.threeD -or $shape.shadow -or $shape.centerLine)
-    foreach($side in @('Left','Right','Top','Bottom')){
-        $line=$shape.borders.$side
+    if($Native){
+        if(($shape.attributesRaw -band 0xFF00) -ne 0 -or $shape.slashCode -notin @(0,2) -or $shape.backSlashCode -notin @(0,2)){
+            throw 'Unverified HWP diagonal border options.'
+        }
+        $sig['slash']=$shape.slashCode -eq 2
+        $sig['backSlash']=$shape.backSlashCode -eq 2
+    }else{
+        foreach($key in @('slash','backSlash')){
+            $node=$shape.$key
+            if($null -ne $node -and ($node.attributes.type -cnotin @('CENTER','NONE') -or
+               $node.attributes.Crooked -cne '0' -or $node.attributes.isCounter -cne '0')){throw 'Unverified HWPX diagonal border options.'}
+            $sig[$key]=$null -ne $node -and $node.attributes.type -ceq 'CENTER'
+        }
+    }
+    $sides=@('Left','Right','Top','Bottom')
+    if($sig.slash -or $sig.backSlash){$empty=$false;$sides+='Diagonal'}
+    foreach($side in $sides){
+        $line=if($side -ceq 'Diagonal'){$shape.diagonal}else{$shape.borders.$side}
         if($Native){
             $names=@('NONE','SOLID','DOT','DASH','DASH_DOT','DASH_DOT_DOT','LONG_DASH','CIRCLE','DOUBLE_SLIM','SLIM_THICK','THICK_SLIM','SLIM_THICK_SLIM','WAVE','DOUBLEWAVE','THICK3D','THICKREV3D','3D','REV3D')
             $code=[int]$line.typeCode
@@ -241,8 +346,43 @@ function Get-HwpConversionBorderSignature {
         $sig[$side]=$type
         if($type -cne 'NONE'){$empty=$false;$sig[$side+'Width']=$line.widthMm;$sig[$side+'Color']=([string]$line.color).ToUpperInvariant()}
     }
-    if($Native -and ($shape.fill.typeRaw -notin @(0,1) -or ($null -ne $shape.fill.solid -and $shape.fill.solid.patternType -ne -1))){throw 'Advanced HWP fill is not independently verified for conversion.'}
-    if($null -ne $shape.fill.gradient -or $null -ne $shape.fill.image){throw 'Advanced HWPX fill cannot be certified for conversion.'}
+    if($Native -and ($shape.fill.typeRaw -notin @(0,1,2,4) -or $shape.fill.extraBytes -ne 0)){throw 'Unsupported HWP fill data.'}
+    if(-not $Native -and $shape.fill.brushCount -gt 1){throw 'Unsupported HWPX fill combination.'}
+    if($shape.fill.alpha -ne 0){throw 'HWP fill transparency requires independent verification.'}
+    if($null -ne $shape.fill.image){
+        $image=$shape.fill.image
+        if($Native){
+            $modes=@{0='TILE';5='TOTAL';6='CENTER';15='ZOOM'}
+            if(-not $modes.ContainsKey([int]$image.modeCode) -or $image.brightness -ne 0 -or $image.contrast -ne 0 -or
+               $image.effectCode -ne 0 -or $image.binDataId -lt 1){throw 'Unsupported HWP image fill.'}
+            $sig['mode']=$modes[[int]$image.modeCode]
+            $sig['asset']='BIN{0:X4}' -f [int]$image.binDataId
+        }else{
+            $a=$image.source.attributes
+            if($a.effect -cne 'REAL_PIC' -or $a.bright -cne '0' -or $a.contrast -cne '0' -or $a.alpha -cne '0'){throw 'Unsupported HWPX image fill effects.'}
+            $sig['mode']=[string]$image.mode
+            $sig['asset']=[string]$a.binaryItemIDRef
+        }
+        $empty=$false
+    }
+    if($null -ne $shape.fill.gradient){
+        $g=$shape.fill.gradient
+        if($g.colorCount -ne 2 -or @($g.colors).Count -ne 2 -or @($g.positions).Count -ne 0 -or $null -eq $g.stepCenter -or
+            (-not $Native -and $g.childCount -ne 2)){throw 'Unsupported gradient color stops.'}
+        if($Native){
+            if($g.typeCode -notin @(1,2,3)){throw 'Unverified HWP gradient type.'}
+            $sig['gradient']=@('','LINEAR','RADIAL','CONICAL')[$g.typeCode]
+        }else{$sig['gradient']=[string]$g.type}
+        foreach($key in @('angle','centerX','centerY','blur','stepCenter')){$sig[$key]=[long]$g.$key}
+        $sig['colors']=@($g.colors|ForEach-Object {([string]$_).ToUpperInvariant()})
+        $empty=$false
+    }
+    if($null -ne $shape.fill.solid -and $shape.fill.solid.patternType -ne -1){
+        if($shape.fill.solid.patternType -notin @(0,1,2,3,4,5)){throw 'Unsupported fill hatch style.'}
+        $sig['pattern']=[int]$shape.fill.solid.patternType
+        $sig['hatchColor']=([string]$shape.fill.solid.patternColor).ToUpperInvariant()
+        $empty=$false
+    }
     $background=if($null -eq $shape.fill.solid){'NONE'}else{([string]$shape.fill.solid.backgroundColor).ToUpperInvariant()}
     $sig['background']=$background
     if($background -cne 'NONE'){$empty=$false}
@@ -250,11 +390,32 @@ function Get-HwpConversionBorderSignature {
     return ($sig|ConvertTo-Json -Compress)
 }
 
+function New-HwpConversionIndexes {
+    param($Resources)
+    $indexes=@{borderSignatures=@{}}
+    foreach($kind in @('charShapes','paraShapes','borderFills')){
+        $byId=@{}
+        foreach($item in $Resources.$kind){
+            if($null -eq $item.id -or $byId.ContainsKey([long]$item.id)){throw 'Missing or ambiguous font/paragraph resource during conversion verification.'}
+            $byId[[long]$item.id]=$item
+        }
+        $indexes[$kind]=$byId
+    }
+    return $indexes
+}
+
 function Get-HwpConversionResource {
     param($Resources,[long]$Id)
-    $matches=@($Resources|Where-Object {$_.id -eq $Id})
-    if($matches.Count -ne 1){throw 'Missing or ambiguous font/paragraph resource during conversion verification.'}
-    return $matches[0]
+    if(!$Resources.ContainsKey($Id)){throw 'Missing or ambiguous font/paragraph resource during conversion verification.'}
+    return $Resources[$Id]
+}
+
+function Get-HwpCachedBorderSignature {
+    param($Styles,[long]$Id,[bool]$Native)
+    if(!$Styles.borderSignatures.ContainsKey($Id)){
+        $Styles.borderSignatures[$Id]=Get-HwpConversionBorderSignature $Styles.borderFills $Id $Native
+    }
+    return $Styles.borderSignatures[$Id]
 }
 
 function Get-HwpConversionCharSignature {
@@ -262,14 +423,22 @@ function Get-HwpConversionCharSignature {
     $result=[ordered]@{size=$Shape.fontSizeRaw;color=([string]$Shape.textColor).ToUpperInvariant();shade=([string]$Shape.shadeColor).ToUpperInvariant()}
     foreach($name in @('bold','italic','emboss','engrave','superscript','subscript','useFontSpace','kerning')){$result[$name]=[bool]$Shape.attributes.$name}
     foreach($lang in @('Hangul','Latin','Hanja','Japanese','Other','Symbol','User')){$result['font'+$lang]=[string]$Shape.resolvedFontNames.$lang}
-    $result['border']=Get-HwpConversionBorderSignature $Resources.borderFills $Shape.borderFillId $Native
+    $result['border']=Get-HwpCachedBorderSignature $Resources $Shape.borderFillId $Native
     if($Native){
         $strikeFlag=([uint32]$Shape.attributesRaw -shr 18) -band 7
         if($strikeFlag -notin @(0,1)){throw 'Unsupported HWP strikeout properties.'}
-        $allowed=[uint32]0x4201FFFF
+        $allowed=[uint32]0x4221FFFF
         if($strikeFlag -eq 1){$allowed=$allowed -bor [uint32]0x3C040000}
         $unknownMask=[uint32]::MaxValue -bxor $allowed
-        if(([uint32]$Shape.attributesRaw -band $unknownMask) -ne 0 -or $Shape.attributes.outlineCode -ne 0 -or $Shape.attributes.shadowCode -ne 0){throw 'Advanced font effects are not independently verified for HWP conversion.'}
+        if(([uint32]$Shape.attributesRaw -band $unknownMask) -ne 0 -or $Shape.attributes.outlineCode -gt 6 -or $Shape.attributes.shadowCode -gt 2){throw 'Advanced font effects are not independently verified for HWP conversion.'}
+        $result['outline']=@('NONE','SOLID','DOT','THICK','DASH','DASH_DOT','DASH_DOT_DOT')[[int]$Shape.attributes.outlineCode]
+        $result['emphasis']=if(([uint32]$Shape.attributesRaw -band 0x200000) -ne 0){'DOT_ABOVE'}else{'NONE'}
+        $result['shadow']=@('NONE','DROP','CONTINUOUS')[[int]$Shape.attributes.shadowCode]
+        if($result.shadow -cne 'NONE'){
+            $result['shadowX']=[int]$Shape.shadowOffset.x
+            $result['shadowY']=[int]$Shape.shadowOffset.y
+            $result['shadowColor']=([string]$Shape.shadowColor).ToUpperInvariant()
+        }
         foreach($name in @('ratios','spacings','relativeSizes','offsets')){
             foreach($lang in @('Hangul','Latin','Hanja','Japanese','Other','Symbol','User')){$result[$name+$lang]=[int]$Shape.$name.$lang}
         }
@@ -277,7 +446,7 @@ function Get-HwpConversionCharSignature {
         if($strikeFlag -eq 1 -and $type -ceq 'CENTER'){$type='NONE'}
         $result['underline']=$type
         if($type -cne 'NONE'){
-            $underlineShapes=@('SOLID','DOT','DASH','DASH_DOT','DASH_DOT_DOT','LONG_DASH','CIRCLE','DOUBLE_SLIM','SLIM_THICK','THICK_SLIM','SLIM_THICK_SLIM','WAVE')
+            $underlineShapes=@('SOLID','DOT','DASH','DASH_DOT','DASH_DOT_DOT','LONG_DASH','CIRCLE','DOUBLE_SLIM','SLIM_THICK','THICK_SLIM','SLIM_THICK_SLIM','WAVE','DOUBLEWAVE','THICK3D','THICKREV3D','3D')
             $shapeCode=[int]$Shape.attributes.underlineShapeCode
             if($shapeCode -lt 0 -or $shapeCode -ge $underlineShapes.Count){throw 'Unsupported native underline shape.'}
             $result['underlineShape']=$underlineShapes[$shapeCode];$result['underlineColor']=([string]$Shape.underlineColor).ToUpperInvariant()
@@ -285,11 +454,22 @@ function Get-HwpConversionCharSignature {
         $result['strikeout']='NONE'
         if($strikeFlag -eq 1){
             $shapeCode=([uint32]$Shape.attributesRaw -shr 26) -band 15
-            $strikeShapes=@('SOLID','DOT','DASH','DASH_DOT','DASH_DOT_DOT','LONG_DASH','CIRCLE','DOUBLE_SLIM','SLIM_THICK','THICK_SLIM','SLIM_THICK_SLIM','WAVE')
+            $strikeShapes=@('SOLID','DOT','DASH','DASH_DOT','DASH_DOT_DOT','LONG_DASH','CIRCLE','DOUBLE_SLIM','SLIM_THICK','THICK_SLIM','SLIM_THICK_SLIM','WAVE','DOUBLEWAVE','THICK3D','THICKREV3D','3D')
             if($shapeCode -ge $strikeShapes.Count -or [string]::IsNullOrEmpty([string]$Shape.strikeColor) -or $Shape.strikeColor -ceq 'NONE'){throw 'Unsupported HWP strikeout shape or color.'}
             $result['strikeout']=$strikeShapes[$shapeCode];$result['strikeoutColor']=([string]$Shape.strikeColor).ToUpperInvariant()
         }
     }else{
+        $outline=@($Shape.properties.children|Where-Object element -CEQ 'outline')
+        $shadow=@($Shape.properties.children|Where-Object element -CEQ 'shadow')
+        if($outline.Count -ne 1 -or $shadow.Count -ne 1){throw 'Missing or ambiguous HWPX character effects.'}
+        $result['outline']=[string]$outline[0].attributes.type
+        $result['emphasis']=[string]$Shape.properties.attributes.symMark
+        $result['shadow']=[string]$shadow[0].attributes.type
+        if($result.shadow -cne 'NONE'){
+            $result['shadowX']=[int]$shadow[0].attributes.offsetX
+            $result['shadowY']=[int]$shadow[0].attributes.offsetY
+            $result['shadowColor']=([string]$shadow[0].attributes.color).ToUpperInvariant()
+        }
         foreach($pair in @(@('ratios','ratio'),@('spacings','spacing'),@('relativeSizes','relSz'),@('offsets','offset'))){
             $nodes=@($Shape.properties.children|Where-Object element -CEQ $pair[1])
             if($nodes.Count -ne 1){throw 'Converted language font geometry is missing.'}
@@ -308,36 +488,45 @@ function Get-HwpConversionCharSignature {
 }
 
 function Assert-HwpInputStyles {
-    param($Source,$Actual)
+    param($Source,$Actual,$sourceStyles,$actualStyles)
+    $stylePairs=@{}
     $nativeChars=@{};$xmlChars=@{}
     foreach($p in $Source.Paragraphs){foreach($r in $p.charShapeRuns){$nativeChars[[long]$r.charShapeId]=$null}}
-    foreach($id in @($nativeChars.Keys)){$nativeChars[$id]=Get-HwpConversionCharSignature (Get-HwpConversionResource $Source.Resources.charShapes $id) $true $Source.Resources}
+    foreach($id in @($nativeChars.Keys)){$nativeChars[$id]=Get-HwpConversionCharSignature (Get-HwpConversionResource $sourceStyles.charShapes $id) $true $sourceStyles}
     foreach($p in $Actual.Paragraphs){foreach($r in $p.charShapeRuns){$xmlChars[[long]$r.charShapeId]=$null}}
-    foreach($id in @($xmlChars.Keys)){$xmlChars[$id]=Get-HwpConversionCharSignature (Get-HwpConversionResource $Actual.Resources.charShapes $id) $false $Actual.Resources}
+    foreach($id in @($xmlChars.Keys)){$xmlChars[$id]=Get-HwpConversionCharSignature (Get-HwpConversionResource $actualStyles.charShapes $id) $false $actualStyles}
     for($i=0;$i -lt @($Source.Paragraphs).Count;$i++){
         $a=$Source.Paragraphs[$i];$b=$Actual.Paragraphs[$i]
         if(([int]$a.breakTypeRaw -band 4) -ne $(if($b.pageBreak){4}else{0}) -or ([int]$a.breakTypeRaw -band 8) -ne $(if($b.columnBreak){8}else{0})){throw 'Converted paragraph page/column break differs.'}
-        $s=Get-HwpConversionResource $Source.Resources.paraShapes $a.paraShapeId
-        $t=Get-HwpConversionResource $Actual.Resources.paraShapes $b.paraShapeId
-        if(-not (Test-HwpConversionTextEqual (Get-HwpConversionBorderSignature $Source.Resources.borderFills $s.borderFillId $true) (Get-HwpConversionBorderSignature $Actual.Resources.borderFills $t.borderFillId $false))){throw 'Converted paragraph border differs.'}
-        if($s.alignment -cne $t.alignment -or $s.indent.point -ne $t.indent.point){throw 'Converted paragraph alignment or indent differs.'}
-        foreach($side in @('left','right','before','after')){if($s.margins.$side.point -ne $t.margins.$side.point){throw 'Converted paragraph margin differs.'}}
-        $lineType=if($s.lineSpacing.type -ceq 'MINIMUM'){'AT_LEAST'}else{$s.lineSpacing.type}
-        if($lineType -cnotin @('PERCENT','FIXED','BETWEEN_LINES','AT_LEAST')){throw 'Unsupported paragraph line spacing type.'}
-        if($lineType -cne 'PERCENT' -and ($null -eq $s.lineSpacing.measurement -or $null -eq $t.lineSpacing.measurement)){throw 'Missing paragraph line spacing measurement.'}
-        $sourceLineValue=if($lineType -ceq 'PERCENT'){$s.lineSpacing.value}else{$s.lineSpacing.measurement.point}
-        $lineValue=if($lineType -ceq 'PERCENT'){$t.lineSpacing.value}else{$t.lineSpacing.measurement.point}
-        if($lineType -cne $t.lineSpacing.type -or $sourceLineValue -ne $lineValue){throw 'Converted paragraph line spacing differs.'}
-        $shapeXml=[Xml.XmlDocument]::new();$shapeXml.XmlResolver=$null;$shapeXml.LoadXml($t.properties.xml)
-        $breaks=$shapeXml.DocumentElement.SelectSingleNode('*[local-name()="breakSetting"]')
-        foreach($flag in @('widowOrphan','keepWithNext','keepLines','pageBreakBefore')){
-            if($null -eq $breaks -or [bool]$s.$flag -ne ($breaks.GetAttribute($flag) -cin @('1','true'))){throw 'Converted paragraph break setting differs.'}
+        $pair="$($a.paraShapeId),$($b.paraShapeId)"
+        if(!$stylePairs.ContainsKey($pair)){
+            $stylePairs[$pair]=$true
+            $s=Get-HwpConversionResource $sourceStyles.paraShapes $a.paraShapeId
+            $t=Get-HwpConversionResource $actualStyles.paraShapes $b.paraShapeId
+            if(-not (Test-HwpConversionTextEqual (Get-HwpCachedBorderSignature $sourceStyles $s.borderFillId $true) (Get-HwpCachedBorderSignature $actualStyles $t.borderFillId $false))){throw 'Converted paragraph border differs.'}
+            if($s.borderConnect -ne $t.borderConnect -or $s.borderIgnoreMargin -ne $t.borderIgnoreMargin){throw 'Converted paragraph border flags differ.'}
+            foreach($side in @('left','right','top','bottom')){if($s.borderOffsets.$side.raw -ne $t.borderOffsets.$side.raw){throw 'Converted paragraph border offset differs.'}}
+            if($s.alignment -cne $t.alignment -or $s.indent.point -ne $t.indent.point){throw 'Converted paragraph alignment or indent differs.'}
+            foreach($side in @('left','right','before','after')){if($s.margins.$side.point -ne $t.margins.$side.point){throw 'Converted paragraph margin differs.'}}
+            $lineType=if($s.lineSpacing.type -ceq 'MINIMUM'){'AT_LEAST'}else{$s.lineSpacing.type}
+            if($lineType -cnotin @('PERCENT','FIXED','BETWEEN_LINES','AT_LEAST')){throw 'Unsupported paragraph line spacing type.'}
+            if($lineType -cne 'PERCENT' -and ($null -eq $s.lineSpacing.measurement -or $null -eq $t.lineSpacing.measurement)){throw 'Missing paragraph line spacing measurement.'}
+            $sourceLineValue=if($lineType -ceq 'PERCENT'){$s.lineSpacing.value}else{$s.lineSpacing.measurement.point}
+            $lineValue=if($lineType -ceq 'PERCENT'){$t.lineSpacing.value}else{$t.lineSpacing.measurement.point}
+            if($lineType -cne $t.lineSpacing.type -or $sourceLineValue -ne $lineValue){throw 'Converted paragraph line spacing differs.'}
+            $shapeXml=[Xml.XmlDocument]::new();$shapeXml.XmlResolver=$null;$shapeXml.LoadXml($t.properties.xml)
+            $fontHeight=$shapeXml.DocumentElement.GetAttribute('fontLineHeight')
+            if($fontHeight -cnotin @('0','1','true','false') -or [bool]$s.fontLineHeight -ne ($fontHeight -cin @('1','true'))){throw 'Converted paragraph font line height differs.'}
+            $breaks=$shapeXml.DocumentElement.SelectSingleNode('*[local-name()="breakSetting"]')
+            foreach($flag in @('widowOrphan','keepWithNext','keepLines','pageBreakBefore')){
+                if($null -eq $breaks -or [bool]$s.$flag -ne ($breaks.GetAttribute($flag) -cin @('1','true'))){throw 'Converted paragraph break setting differs.'}
+            }
+            if($s.breakNonLatinWordCode -notin @(0,1) -or $breaks.GetAttribute('breakNonLatinWord') -cne @('BREAK_WORD','KEEP_WORD')[[int]$s.breakNonLatinWordCode]){throw 'Converted Korean word wrapping differs.'}
+            if($s.breakLatinWordCode -notin @(0,1,2) -or $breaks.GetAttribute('breakLatinWord') -cne @('KEEP_WORD','HYPHENATION','BREAK_WORD')[[int]$s.breakLatinWordCode]){throw 'Converted Latin word wrapping differs.'}
+            $auto=$shapeXml.DocumentElement.SelectSingleNode('*[local-name()="autoSpacing"]')
+            if($null -eq $auto -or [bool]$s.autoSpacing.eAsianEnglish -ne ($auto.GetAttribute('eAsianEng') -cin @('1','true')) -or [bool]$s.autoSpacing.eAsianNumber -ne ($auto.GetAttribute('eAsianNum') -cin @('1','true'))){throw 'Converted paragraph automatic spacing differs.'}
+            if([bool]$s.snapToGrid -ne ($shapeXml.DocumentElement.GetAttribute('snapToGrid') -cin @('1','true'))){throw 'Converted paragraph grid setting differs.'}
         }
-        if($s.breakNonLatinWordCode -notin @(0,1) -or $breaks.GetAttribute('breakNonLatinWord') -cne @('BREAK_WORD','KEEP_WORD')[[int]$s.breakNonLatinWordCode]){throw 'Converted Korean word wrapping differs.'}
-        if($s.breakLatinWordCode -notin @(0,1,2) -or $breaks.GetAttribute('breakLatinWord') -cne @('KEEP_WORD','HYPHENATION','BREAK_WORD')[[int]$s.breakLatinWordCode]){throw 'Converted Latin word wrapping differs.'}
-        $auto=$shapeXml.DocumentElement.SelectSingleNode('*[local-name()="autoSpacing"]')
-        if($null -eq $auto -or [bool]$s.autoSpacing.eAsianEnglish -ne ($auto.GetAttribute('eAsianEng') -cin @('1','true')) -or [bool]$s.autoSpacing.eAsianNumber -ne ($auto.GetAttribute('eAsianNum') -cin @('1','true'))){throw 'Converted paragraph automatic spacing differs.'}
-        if([bool]$s.snapToGrid -ne ($shapeXml.DocumentElement.GetAttribute('snapToGrid') -cin @('1','true'))){throw 'Converted paragraph grid setting differs.'}
         $left=@($a.charShapeRuns);$right=@($b.charShapeRuns)
         if($left.Count -eq 0 -or $right.Count -eq 0 -or $left[0].textStart -ne 0 -or $right[0].start -ne 0){throw 'Missing initial font run during conversion verification.'}
         if($a.text.Length -eq 0){
@@ -458,7 +647,7 @@ function Invoke-HwpInputWorker {
         $pending=$false
         if($null -ne $native -and $r.status -ceq 'PENDING_AUDIT' -and $r.engine -ceq 'HwpForge Rust' -and $null -ne $r.PSObject.Properties['warningCount'] -and $null -ne $r.PSObject.Properties['audits']){
             $audits=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$valid=$true
-            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','click','formula','page_number','hyperlink','cell_state','header_footer') -or -not $audits.Add([string]$name)){$valid=$false}}
+            foreach($name in @($r.audits)){if([string]$name -cnotin @('image','image_fill','line','rectangle','dynamic_fields','inline_marks','click_prompt','click','formula','page_number','hyperlink','cell_state','header_footer') -or -not $audits.Add([string]$name)){$valid=$false}}
             $expected=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             if($audits.Contains('image')){$null=$expected.Add('image.geometry.audit_pending: picture source correspondence and rendering require independent verification')}
             if($audits.Contains('formula')){$null=$expected.Add('field.formula.audit_pending: formula field output requires independent preservation verification')}
@@ -509,7 +698,9 @@ function Invoke-HwpToHwpx {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$LiteralPath,
-        [Parameter(Mandatory)][string]$OutputPath
+        [Parameter(Mandatory)][string]$OutputPath,
+        [switch]$SplitTallTables,
+        [switch]$FitWideTables
     )
     $workspace='';$workspaceOwned=$false;$sourceStream=$null;$result=$null
     try {
@@ -536,6 +727,7 @@ function Invoke-HwpToHwpx {
         if((Get-HwpSha256 $snapshot) -cne $sourceHash){throw 'HWP input changed while taking its read-only snapshot.'}
         $source=Get-HwpPortableInspection -LiteralPath $snapshot -ExpectedSha256 $sourceHash -MaximumFileBytes 104857600
         if($source.Status -notin @('PASS','PASS_WITH_WARNINGS')){throw ($source.Errors -join ' ')}
+        if($source.Data.TrackedChanges){throw '변경 추적 이력의 손실을 막기 위해 이 파일의 HWPX 변환을 중단했습니다. 원본 HWP를 읽을 수 있습니다.'}
         $candidate=Join-Path $workspace 'candidate.hwpx'
         $worker=Invoke-HwpInputWorker -InputPath $snapshot -OutputPath $candidate -Workspace $workspace
         $transientCellCount=Assert-HwpTransientCellState -Source $source.Data -Worker $worker
@@ -549,9 +741,9 @@ function Invoke-HwpToHwpx {
             $null=Assert-HwpHyphenConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
         }
         $imageAudited=$false
-        if($worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'image'){
+        if($worker.status -ceq 'PENDING_AUDIT' -and (@($worker.audits) -ccontains 'image' -or @($worker.audits) -ccontains 'image_fill')){
             Import-Module (Join-Path $PSScriptRoot 'HwpImageAudit.psm1') -ErrorAction Stop
-            $imageCount=Assert-HwpImageConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
+            $imageCount=Assert-HwpImageConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate -FillResources $actual.Resources -IncludeFills:($worker.audits -ccontains 'image_fill') -OnlyFills:($worker.audits -cnotcontains 'image')
             if($imageCount -le 0){throw 'Independent image audit produced no verified pictures.'}
             $imageAudited=$true
         }
@@ -591,12 +783,26 @@ function Invoke-HwpToHwpx {
             $headerFooterAudited=$true
         }
         Import-Module (Join-Path $PSScriptRoot 'HwpSectionPresentationAudit.psm1') -ErrorAction Stop
-        $sectionPresentations=Assert-HwpSectionPresentationConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
+        $lineSections=@{};$rectangleSections=@{};$dynamicSections=@{};$inlineSections=@{};$promptSections=@{}
+        $sectionPresentations=Assert-HwpSectionPresentationConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate -LineSections $lineSections -DynamicSections $dynamicSections -InlineSections $inlineSections -PromptSections $promptSections -RectangleSections $rectangleSections
+        if(($promptSections.Count -gt 0) -ne ($worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'click_prompt') -or
+           ($promptSections.Count -gt 0 -and $clickAudited)){throw 'Click prompt audit declaration differs.'}
+        if(($inlineSections.Count -gt 0) -ne ($worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'inline_marks')){throw 'Inline control audit declaration differs.'}
+        if(($dynamicSections.Count -gt 0) -ne ($worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'dynamic_fields')){throw 'Automatic field audit declaration differs.'}
+        if(($rectangleSections.Count -gt 0) -ne ($worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'rectangle')){throw 'Rectangle audit declaration differs.'}
+        if(($lineSections.Count -gt 0) -ne ($worker.status -ceq 'PENDING_AUDIT' -and @($worker.audits) -ccontains 'line')){throw 'Horizontal line audit declaration differs.'}
         Import-Module (Join-Path $PSScriptRoot 'HwpColumnAudit.psm1') -ErrorAction Stop
         $columns=Assert-HwpColumnConversionForAudit -SourcePath $snapshot -Source $source.Data -CandidatePath $candidate
         $null=Assert-HwpInputConversionContent -Source $source.Data -Actual $actual -AuditedImages:$imageAudited
-        Assert-HwpInputStructure $snapshot $source.Data -AuditedImages:$imageAudited -AuditedClickFields:$clickAudited -AuditedFormulaFields:$formulaAudited -AuditedPageNumber:$pageNumberAudited -AuditedHyperlinks:$hyperlinkAudited -AuditedHeaderFooter:$headerFooterAudited -AuditedSectionPresentations $sectionPresentations -AuditedColumns $columns
-        $smallMarginOverflows=Assert-HwpConvertedTableBounds $candidate
+        Assert-HwpInputStructure $snapshot $source.Data -AuditedImages:$imageAudited -AuditedClickFields:$clickAudited -AuditedFormulaFields:$formulaAudited -AuditedPageNumber:$pageNumberAudited -AuditedHyperlinks:$hyperlinkAudited -AuditedHeaderFooter:$headerFooterAudited -AuditedSectionPresentations $sectionPresentations -AuditedColumns $columns -LineSections $lineSections -DynamicSections $dynamicSections -InlineSections $inlineSections -PromptSections $promptSections -RectangleSections $rectangleSections
+        $fit=$null
+        $smallMarginOverflows=Assert-HwpConvertedTableBounds $candidate -FitCandidateSha256 $actual.Sha256 -FitResult ([ref]$fit) -SplitTallTables:$SplitTallTables -FitWideTables:$FitWideTables
+        if($null -ne $fit){
+            $actual=Get-HwpInspection -LiteralPath $candidate
+            if($actual.Sha256 -cne $fit.Sha256){throw 'Adjusted candidate changed during inspection.'}
+            $null=Assert-HwpInputConversionContent -Source $source.Data -Actual $actual -AuditedImages:$imageAudited -SplitIndexes $fit.Splits -Resized $fit.Resized
+            $smallMarginOverflows=Assert-HwpConvertedTableBounds $candidate
+        }
         if((Get-HwpSha256 $kind.Path) -cne $sourceHash -or (Get-HwpSha256 $snapshot) -cne $sourceHash){throw 'HWP source changed during conversion.'}
         Assert-HwpConversionPath $output
         if((Get-HwpSha256 $candidate) -cne $actual.Sha256){throw 'HWPX candidate changed during verification.'}
@@ -605,8 +811,20 @@ function Invoke-HwpToHwpx {
         if(@($source.Data.Tables).Count -gt 0 -and $worker.engine -cne 'HwpForge Rust'){$layoutWarning+=' 표의 원본 위치 기준과 이동값 일치는 아직 검증하지 못했습니다.'}
         $result=New-HwpResult -Status PASS_WITH_WARNINGS -Command convert-hwpx -Data ([pscustomobject]@{
             SourcePath=$kind.Path;SourceSha256=$sourceHash;OutputPath=$output;OutputSha256=$actual.Sha256
+            SplitTableIndexes=$(if($null -ne $fit){,$fit.Splits}else{,@()})
+            FittedTableWidths=@(if($null -ne $fit){foreach($i in @($fit.Resized.Keys|Sort-Object)){
+                [pscustomobject]@{TableIndex=$i;OriginalWidth=$fit.Resized[$i].OriginalWidth;Width=$fit.Resized[$i].Width}
+            }})
+            AdjustedTableMargins=$(if($null -ne $fit){$fit.Count}else{0})
             Engine=$(if($worker.engine -ceq 'HwpForge Rust'){'HwpForge Rust 0.16.11'}else{'HwpForge 0.16.11'});Offline=$true;NativeLayoutVerified=$false;TemporaryPath=$workspace
         }) -Warnings @($layoutWarning)
+        if($source.Data.PSObject.Properties['LegacyHwpPadding'] -and $source.Data.LegacyHwpPadding){
+            $result.Warnings+=@($source.Warnings | Where-Object {$_ -like '*FAT*'})
+        }
+        if($null -ne $fit -and $fit.Splits.Count -gt 0){$result.Warnings+=@("새 작업본에서 본문 높이를 넘는 표 $($fit.Splits.Count)개를 셀 단위로 쪽을 넘기도록 변경했습니다. 셀 내용은 유지했고 실제 쪽 배치는 미검증입니다.")}
+        if($null -ne $fit -and $fit.Resized.Count -gt 0){$result.Warnings+=@("새 작업본에서 표 $($fit.Resized.Count)개의 열 너비를 비례 축소했습니다. 글자와 병합 범위를 유지했으며 줄바꿈과 쪽 배치가 달라질 수 있습니다.")}
+        if($null -ne $fit -and $fit.Count -gt 0){$result.Warnings+=@("본문 영역에 맞춰 표 $($fit.Count)개의 바깥 여백을 줄였습니다. 안쪽 여백은 유지했습니다.")}
+        if($dynamicSections.Count){$result.Warnings+=@('날짜 또는 사용자 정보 필드의 원래 명령·표시값·서식을 보존했습니다. 한글에서 여는 환경에 따라 값이 갱신될 수 있으므로 외부 공유 전 확인하세요.')}
         if($formulaAudited){$result.Warnings+=@('수식 명령과 저장된 결과는 대조했으나 한컴에서 수식 재계산 동작은 검증하지 않았습니다.')}
         if($transientCellCount -gt 0){$result.Warnings+=@("표 셀 ${transientCellCount}개의 HWP 작업 상태값은 한컴의 HWPX 저장 방식과 같이 전달되지 않습니다. 원본 HWP는 보존했으며 한컴에서의 실제 표시·편집 상태는 확인이 필요합니다.")}
         if($smallMarginOverflows -gt 0){$result.Warnings+=@("표 ${smallMarginOverflows}개의 바깥 여백이 본문 영역을 최대 8 HWP 단위(약 0.03mm) 벗어납니다. 표 자체는 영역 안에 있으나 실제 한컴 배치와 인쇄는 확인이 필요합니다.")}

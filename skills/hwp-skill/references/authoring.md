@@ -233,6 +233,8 @@ XML 요소·속성과 변경하지 않은 파트의 비압축 바이트를 보�
 | `insert-paragraphs` | 기준 문단 `address`, `placement:"before"/"after"`, `paragraphs` 배열 |
 | `delete-paragraph` | 텍스트 전용 문단 `address`, `expectedText` |
 | `replace-run-text` | run의 `address`, `expectedText`, `text` |
+| `replace-text-part` | run의 `address`, 해당 부분의 `partIndex`, `expectedText`, `text` |
+| `fill-click-here` | 누름틀 시작의 `address`, `name`, `expectedText`, `text` |
 | `set-run-style` | 문단/run 주소와 검사한 기존 `charPrIDRef` |
 | `set-paragraph-style` | 문단 주소와 검사한 기존 `paraPrIDRef` |
 | `set-run-format` | 문단/run 주소와 `textStyle` |
@@ -306,6 +308,20 @@ keepWithNext/keepLines/widowOrphan/pageBreakBefore를 지원한다. 일반 작�
 셀을 대상으로 한다.
 텍스트/글자 서식 대상이 여러 텍스트 요소나 컨트롤을 가로지르면 차단한다.
 검사 없이 문단/run 번호나 주소를 추정하지 않는다.
+
+## 양식의 입력칸과 부분 수정
+
+1. HWTX·HWPX는 바로 `inspect`한다. HWT·HWP는 [별도 작업본](hwp-input-conversion.md)을 만들고 그 HWPX를 검사한다. 서식 원본에 덮어쓰지 않는다.
+2. 누름틀은 `Controls[]`에서 `ctrlId=fieldBegin`과 `properties.attributes.type=CLICK_HERE`를 찾는다. 주변 셀 제목, `address`와 `displayText`로 대상을 정한다. 이름이 비면 `name`에 빈 문자열을 보낸다. 이름만으로 일괄 치환하지 않는다.
+3. `edit-hwpx`의 계획 버전은 `2.0`이다. `operations`에 아래와 같이 원문을 대조하는 명령을 넣는다. 주소는 예시를 복사하지 말고 현재 입력의 검사값 전체로 교체한다.
+
+```json
+{"type":"fill-click-here","address":{"version":"1.0","kind":"fieldBegin","part":"Contents/section0.xml","path":[1,0,0,0],"sourceSha256":"<검사값>"},"name":"","expectedText":"이름 입력","text":"홍길동"}
+```
+
+4. 누름틀 시작·끝 사이에서 한 문단 안의 일반 텍스트 요소 하나만 수정한다. 앞뒤 글자와 글꼴은 유지하고 입력 상태 `dirty`를 1로 바꾼다. 보호된 셀·필드, 중첩, 중복 ID, 불명확한 명령 및 외부 데이터 바인딩은 거부한다. 날짜·사용자 정보·계산식 필드에 일반 문자 치환을 적용하지 않는다.
+5. 필드 밖에서 여러 요소가 섞인 run은 `Paragraphs[].charShapeRuns[].textParts[]` 중 하나를 선택한다. `replace-text-part`에는 run 주소와 해당 조각의 `partIndex` 및 `text`를 각각 `partIndex`, `expectedText`로 넣고 변경값을 `text`에 넣는다. 표·그림·탭 같은 경계를 가로지르지 않는다.
+6. 새 HWPX를 검사해 표시 문구, 입력칸 수·식별자, 표·그림·주변 텍스트를 비교한다. 새 파일에는 오래된 미리보기와 해당 선언이 남지 않는다. 입력칸을 특정할 수 없으면 누락한 항목을 밝히고, 빈 문단 추가로 대체하지 않는다.
 
 ## 근사 미리보기와 최종 HWP 변환
 

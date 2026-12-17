@@ -14,6 +14,7 @@ $workerVersion=if(Test-Path -LiteralPath $workerManifest){[version](Get-Content 
 $cellStateSupported=$workerVersion -ge [version]'0.2.0'
 $autoSpacingSupported=$workerVersion -ge [version]'0.3.0'
 $headerFooterSupported=$workerVersion -ge [version]'0.4.0'
+$shapeRepairSupported=$workerVersion -ge [version]'0.5.0'
 $imageFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/images/real_crop_vs_original_two_objects.hwp'
 $imageFixtureDirectory=Split-Path -Parent $imageFixture
 $underlineFixture=Join-Path $PSScriptRoot '../tmp/hwpforge-rust-engine-0.16.11/tests/fixtures/user_samples/sample-char-underline-variants.hwp'
@@ -221,7 +222,7 @@ Describe 'Offline Rust HWP converter' {
         $before=(Get-FileHash -LiteralPath $input).Hash
         $raw=(& $shell -NoProfile -NonInteractive -File $cli convert-hwpx -LiteralPath $input -OutputPath $output) -join "`n"
         $result=$raw|ConvertFrom-Json
-        if($Code -eq 10){$LASTEXITCODE | Should Be 2;$result.status | Should Be 'BLOCKED';Test-Path -LiteralPath $output | Should Be $false;(Get-FileHash -LiteralPath $input).Hash | Should Be $before;return}
+        if($Code -eq 10 -and !$shapeRepairSupported){$LASTEXITCODE | Should Be 2;$result.status | Should Be 'BLOCKED';Test-Path -LiteralPath $output | Should Be $false;(Get-FileHash -LiteralPath $input).Hash | Should Be $before;return}
         $LASTEXITCODE | Should Be 0;$result.status | Should Be 'PASS_WITH_WARNINGS'
         $tampered=Join-Path $TestDrive ("strike-tampered-$Code.hwpx");Copy-Item -LiteralPath $output -Destination $tampered
         Add-Type -AssemblyName System.IO.Compression
@@ -500,7 +501,7 @@ Describe 'Offline Rust HWP converter' {
         Write-ConversionCompoundFile -Path $input -RootStreams @{FileHeader=$header;DocInfo=$doc} -BodyStreams @{Section0=$body}
         $before=(Get-FileHash -LiteralPath $input).Hash
         $result=((& $shell -NoProfile -NonInteractive -File $cli convert-hwpx -LiteralPath $input -OutputPath $output) -join "`n")|ConvertFrom-Json
-        if($Code -eq 10){
+        if($Code -eq 10 -and !$shapeRepairSupported){
             $LASTEXITCODE | Should Be 2
             $result.status | Should Be 'BLOCKED'
             Test-Path -LiteralPath $output | Should Be $false

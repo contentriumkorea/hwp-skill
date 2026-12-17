@@ -19,6 +19,7 @@ struct Cell {
     dirty: bool,
     margins: [u32; 4],
     direction: u32,
+    wrap: u32,
     vertical: u32,
 }
 
@@ -121,12 +122,14 @@ fn native_tables(bytes: &[u8]) -> Result<(Vec<Table>, usize), String> {
             if flags & !0x0505 != 0 {
                 return Err("Unsupported HWP cell flags".into());
             }
-            if flags & 0x0500 != 0 { transient_cells += 1; }
+            if flags & 0x0500 != 0 {
+                transient_cells += 1;
+            }
             let props = u32at(data, base - 4)?;
             let direction = props & 7;
             let wrap = (props >> 3) & 3;
             let vertical = (props >> 5) & 3;
-            if direction > 1 || wrap != 0 || vertical > 2 {
+            if direction > 1 || wrap > 2 || vertical > 2 {
                 return Err("Unsupported HWP cell text direction, wrapping or alignment".into());
             }
             let mut margins = four_u16(data, base + 16)?;
@@ -147,6 +150,7 @@ fn native_tables(bytes: &[u8]) -> Result<(Vec<Table>, usize), String> {
                 dirty: flags & 16 != 0,
                 margins,
                 direction,
+                wrap,
                 vertical,
             });
         }
@@ -264,6 +268,7 @@ fn xml_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
                             dirty: boolean(&e, "dirty")?,
                             margins: [0; 4],
                             direction: 0,
+                            wrap: 0,
                             vertical: 0,
                         };
                         current.cell = Some(XmlCell {
@@ -323,9 +328,15 @@ fn xml_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
                                 cell.margin = true;
                             }
                             _ => {
-                                if cell.sublist || attribute(&e, "lineWrap")? != "BREAK" {
+                                if cell.sublist {
                                     return Err("Unsupported HWPX cell sublist".into());
                                 }
+                                c.wrap = match attribute(&e, "lineWrap")?.as_str() {
+                                    "BREAK" => 0,
+                                    "SQUEEZE" => 1,
+                                    "KEEP" => 2,
+                                    _ => return Err("Unknown HWPX cell wrapping".into()),
+                                };
                                 c.direction = match attribute(&e, "textDirection")?.as_str() {
                                     "HORIZONTAL" => 0,
                                     "VERTICAL" => 1,
@@ -381,6 +392,147 @@ fn xml_tables(bytes: &[u8]) -> Result<Vec<Table>, String> {
     if depth != 0 || !stack.is_empty() {
         return Err("Incomplete HWPX table XML".into());
     }
+    Ok(out)
+}
+
+// Identify each cell by its table, row and column. A nested table must
+// never consume the outer cell's text flow setting.
+type WrapKey = (usize, u32, u32);
+pub(crate) type Wraps = std::collections::BTreeMap<WrapKey, &'static str>;
+
+pub(crate) fn cell_wraps(source: &[u8]) -> Result<Wraps, String> {
+    let mut map = Wraps::new();
+    for (index, table) in native_tables(source)?.0.into_iter().enumerate() {
+        for cell in table.cells {
+            let label = match cell.wrap {
+                0 => continue,
+                1 => "SQUEEZE",
+                2 => "KEEP",
+                _ => return Err("Unsupported cell line wrapping".into()),
+            };
+            if map.len() >= 100_000 || map.insert((index, cell.row, cell.col), label).is_some() {
+                return Err("Invalid or duplicate native cell wrap address".into());
+            }
+        }
+    }
+    Ok(map)
+}
+
+#[derive(Default)]
+struct WrapTarget {
+    addr: Option<(u32, u32)>,
+    range: Option<(usize, usize)>,
+    depth: usize,
+}
+
+pub(crate) fn patch_wraps(xml: Vec<u8>, mut map: Wraps) -> Result<Vec<u8>, String> {
+    if map.is_empty() {
+        return Ok(xml);
+    }
+    let mut tables: Vec<(usize, Option<WrapTarget>)> = Vec::new();
+    let mut count = 0usize;
+    let mut depth = 0usize;
+    let mut patches = Vec::new();
+    let mut reader = Reader::from_reader(xml.as_slice());
+    loop {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event().map_err(|_| "Invalid cell wrap XML")?;
+        match event {
+            Event::Empty(ref e) | Event::Start(ref e) => {
+                let empty = matches!(event, Event::Empty(_));
+                match e.name().as_ref() {
+                    "hp:tbl" if !empty => {
+                        tables.push((count, None));
+                        count += 1;
+                    }
+                    "hp:tc" if !empty => {
+                        let (_, cell) = tables.last_mut().ok_or("Orphan wrap cell")?;
+                        if cell
+                            .replace(WrapTarget {
+                                depth,
+                                ..Default::default()
+                            })
+                            .is_some()
+                        {
+                            return Err("Unclosed wrap cell".into());
+                        }
+                    }
+                    "hp:subList" | "hp:cellAddr" => {
+                        if let Some((_, Some(cell))) = tables.last_mut() {
+                            if depth == cell.depth + 1 {
+                                if e.name().as_ref() == "hp:cellAddr" {
+                                    let addr = (integer(e, "rowAddr")?, integer(e, "colAddr")?);
+                                    if cell.addr.replace(addr).is_some() {
+                                        return Err("Duplicate cell wrap address".into());
+                                    }
+                                } else if empty
+                                    || cell
+                                        .range
+                                        .replace((start, reader.buffer_position() as usize))
+                                        .is_some()
+                                {
+                                    return Err("Ambiguous cell wrap list".into());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !empty {
+                    depth += 1;
+                    if depth > 128 {
+                        return Err("Excessive wrap depth".into());
+                    }
+                }
+            }
+            Event::End(e) => {
+                depth = depth.checked_sub(1).ok_or("Invalid wrap depth")?;
+                if e.name().as_ref() == "hp:tbl" {
+                    let (_, cell) = tables.pop().ok_or("Orphan wrap table end")?;
+                    if cell.is_some() {
+                        return Err("Unclosed wrap table".into());
+                    }
+                } else if e.name().as_ref() == "hp:tc" {
+                    let (index, slot) = tables.last_mut().ok_or("Orphan wrap cell end")?;
+                    let cell = slot.take().ok_or("Missing wrap cell")?;
+                    let (row, col) = cell.addr.ok_or("Missing wrap address")?;
+                    if let Some(value) = map.remove(&(*index, row, col)) {
+                        let (lo, hi) = cell.range.ok_or("Missing text flow list")?;
+                        let mut sub = Reader::from_reader(&xml[lo..hi]);
+                        let Event::Start(node) =
+                            sub.read_event().map_err(|_| "Invalid wrap list")?
+                        else {
+                            return Err("Unexpected wrap list".into());
+                        };
+                        let revised = crate::table_placement_patch::rewrite(
+                            &node,
+                            &[("lineWrap", value.into())],
+                            false,
+                        )?;
+                        patches.push((lo, hi, revised));
+                    }
+                }
+            }
+            Event::Eof => break,
+            Event::DocType(_) => return Err("Unexpected DTD in table XML".into()),
+            _ => {}
+        }
+    }
+    if depth != 0 || !tables.is_empty() || !map.is_empty() {
+        return Err("Missing native cell wrap target".into());
+    }
+    patches.sort_unstable_by_key(|(lo, _, _)| *lo);
+    let mut cursor = 0;
+    let mut out = Vec::with_capacity(xml.len());
+    for (lo, hi, revised) in patches {
+        if lo < cursor {
+            return Err("Overlapping cell wrap ranges".into());
+        }
+        out.extend_from_slice(&xml[cursor..lo]);
+        out.extend(revised);
+        cursor = hi;
+    }
+    out.extend_from_slice(&xml[cursor..]);
     Ok(out)
 }
 
@@ -464,7 +616,10 @@ mod tests {
             assert_eq!(count, usize::from(flags & 0x500 != 0));
         }
         for flags in [2, 8, 0x200, 0x600, 0x8000] {
-            assert_eq!(native_tables(&hwp_table_with_flags(flags)).unwrap_err(), "Unsupported HWP cell flags");
+            assert_eq!(
+                native_tables(&hwp_table_with_flags(flags)).unwrap_err(),
+                "Unsupported HWP cell flags"
+            );
         }
     }
 
@@ -483,6 +638,7 @@ mod tests {
             dirty: false,
             margins: [0; 4],
             direction: 0,
+            wrap: 0,
             vertical: 0,
         }
     }

@@ -485,6 +485,13 @@ fn parse_gradation_fill_payload(cur: &mut Cursor<&[u8]>) -> Hwp5Result<Hwp5RawGr
     let center_y = cur.read_i32::<LittleEndian>()?;
     let blur = cur.read_u32::<LittleEndian>()?;
     let color_count = cur.read_u32::<LittleEndian>()? as usize;
+    let remaining = (cur.get_ref().len() as u64).saturating_sub(cur.position());
+    if color_count > 4096 || color_count as u64 > remaining / 4 {
+        return Err(Hwp5Error::RecordParse {
+            offset: cur.position() as usize,
+            detail: "BorderFill gradation color count exceeds payload or limit".to_string(),
+        });
+    }
     let mut colors = Vec::with_capacity(color_count);
     for _ in 0..color_count {
         colors.push(cur.read_u32::<LittleEndian>()?);

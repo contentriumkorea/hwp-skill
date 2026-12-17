@@ -209,6 +209,8 @@ function ConvertFrom-HwpPortableBorderFillPayload {
     $diagonalColorRaw = [BitConverter]::ToUInt32($Bytes, 28)
     $fill = [pscustomobject][ordered]@{
         typeRaw = [uint32]0
+        alpha = 0
+        extraBytes = 0
         types = @()
         solid = $null
         gradient = $null
@@ -235,15 +237,16 @@ function ConvertFrom-HwpPortableBorderFillPayload {
         }
         if (($fillType -band 0x4) -ne 0) {
             $fillTypes.Add('GRADIENT')
-            if (($cursor + 12) -gt $Bytes.Length) { throw [IO.InvalidDataException]::new('HWP 그러데이션 정보가 중간에서 끝났습니다.') }
-            $gradientType = [BitConverter]::ToInt16($Bytes, $cursor)
-            $angle = [BitConverter]::ToInt16($Bytes, $cursor + 2)
-            $centerX = [BitConverter]::ToInt16($Bytes, $cursor + 4)
-            $centerY = [BitConverter]::ToInt16($Bytes, $cursor + 6)
-            $blur = [BitConverter]::ToInt16($Bytes, $cursor + 8)
-            $colorCount = [int][BitConverter]::ToInt16($Bytes, $cursor + 10)
-            if ($colorCount -lt 0 -or $colorCount -gt 4096) { throw [IO.InvalidDataException]::new('HWP 그러데이션 색상 수가 올바르지 않습니다.') }
-            $cursor += 12
+            # HWP 5: BYTE type followed by five unaligned 32-bit words.
+            if (($cursor + 21) -gt $Bytes.Length) { throw [IO.InvalidDataException]::new('HWP 그러데이션 정보가 중간에서 끝났습니다.') }
+            $gradientType = $Bytes[$cursor]
+            $angle = [BitConverter]::ToUInt32($Bytes, $cursor + 1)
+            $centerX = [BitConverter]::ToInt32($Bytes, $cursor + 5)
+            $centerY = [BitConverter]::ToInt32($Bytes, $cursor + 9)
+            $blur = [BitConverter]::ToUInt32($Bytes, $cursor + 13)
+            $colorCount = [BitConverter]::ToUInt32($Bytes, $cursor + 17)
+            if ($colorCount -gt 4096) { throw [IO.InvalidDataException]::new('HWP 그러데이션 색상 수가 올바르지 않습니다.') }
+            $cursor += 21
             $positions = [Collections.Generic.List[int]]::new()
             if ($colorCount -gt 2) {
                 [long]$positionBytes = [long]$colorCount * 4
@@ -262,10 +265,11 @@ function ConvertFrom-HwpPortableBorderFillPayload {
             $cursor += [int]$colorBytes
             $fill.gradient = [pscustomobject][ordered]@{
                 typeCode = [int]$gradientType
-                angle = [int]$angle
+                angle = $angle
                 centerX = [int]$centerX
                 centerY = [int]$centerY
-                blur = [int]$blur
+                blur = $blur
+                stepCenter = $null
                 colorCount = $colorCount
                 positions = @($positions)
                 colors = @($colors)
@@ -283,6 +287,15 @@ function ConvertFrom-HwpPortableBorderFillPayload {
             }
             $cursor += 6
         }
+        if(($fillType -in @(0,1,2,4)) -and $cursor+4 -le $Bytes.Length){
+            $extra=[BitConverter]::ToUInt32($Bytes,$cursor)
+            $cursor+=4
+            if($fillType -eq 4 -and $extra -eq 1 -and $cursor -lt $Bytes.Length){
+                $fill.gradient.stepCenter=[int]$Bytes[$cursor];$cursor++
+            }elseif($extra -ne 0){$fill.extraBytes++}
+            if($fillType -ne 0 -and $cursor -lt $Bytes.Length){$fill.alpha=[int]$Bytes[$cursor];$cursor++}
+        }
+        $fill.extraBytes+=($Bytes.Length-$cursor)
         $fill.types = @($fillTypes)
     }
     [pscustomobject][ordered]@{
@@ -428,6 +441,7 @@ function ConvertFrom-HwpPortableParaShapePayload {
         keepLines = ($attributes1 -band 0x40000) -ne 0
         pageBreakBefore = ($attributes1 -band 0x80000) -ne 0
         verticalAlignmentCode = [int](($attributes1 -shr 20) -band 0x3)
+        fontLineHeight = ($attributes1 -band 0x400000) -ne 0
         margins = [pscustomobject][ordered]@{
             left = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 4)) -StorageScale 2
             right = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 8)) -StorageScale 2
@@ -438,6 +452,8 @@ function ConvertFrom-HwpPortableParaShapePayload {
         tabDefinitionId = [int][BitConverter]::ToUInt16($Bytes, 28)
         numberingOrBulletId = [int][BitConverter]::ToUInt16($Bytes, 30)
         borderFillId = [int][BitConverter]::ToUInt16($Bytes, 32)
+        borderConnect = ($attributes1 -band 0x10000000) -ne 0
+        borderIgnoreMargin = ($attributes1 -band 0x20000000) -ne 0
         borderOffsets = [pscustomobject][ordered]@{
             left = New-HwpMeasurement -Raw ([BitConverter]::ToInt16($Bytes, 34))
             right = New-HwpMeasurement -Raw ([BitConverter]::ToInt16($Bytes, 36))
@@ -471,8 +487,11 @@ function Get-HwpPortableDocInfoData {
     $borderFills = [Collections.Generic.List[object]]::new()
     $charShapePayloads = [Collections.Generic.List[byte[]]]::new()
     $paraShapes = [Collections.Generic.List[object]]::new()
+    $revisionRecords = 0
     foreach ($record in $records) {
         switch ([int]$record.tagId) {
+            0x60 { $revisionRecords++ }
+            0x61 { $revisionRecords++ }
             0x11 {
                 $count = [Math]::Min(18, [Math]::Floor($record.payload.Length / 4))
                 for ($index = 0; $index -lt $count; $index++) {
@@ -535,6 +554,7 @@ function Get-HwpPortableDocInfoData {
             paraShapes = @($paraShapes)
         }
         mappingCounts = @($mappingCounts)
+        revisionRecordCount = $revisionRecords
         recordCount = $records.Count
     }
 }
@@ -648,11 +668,16 @@ function ConvertFrom-HwpPortablePageDefinitionPayload {
     )
     if ($Bytes.Length -lt 40) { throw [IO.InvalidDataException]::new('HWP 용지 설정 레코드가 40바이트보다 짧습니다.') }
     $attributes = [BitConverter]::ToUInt32($Bytes, 36)
+    $landscape = ($attributes -band 0x1) -ne 0
+    $paperWidth = [BitConverter]::ToInt32($Bytes, 0)
+    $paperHeight = [BitConverter]::ToInt32($Bytes, 4)
     [pscustomobject][ordered]@{
         index = $Index
-        orientation = if (($attributes -band 0x1) -ne 0) { 'LANDSCAPE' } else { 'PORTRAIT' }
-        width = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 0))
-        height = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 4))
+        orientation = if ($landscape) { 'LANDSCAPE' } else { 'PORTRAIT' }
+        paperWidth = New-HwpMeasurement -Raw $paperWidth
+        paperHeight = New-HwpMeasurement -Raw $paperHeight
+        width = New-HwpMeasurement -Raw $(if ($landscape) { $paperHeight } else { $paperWidth })
+        height = New-HwpMeasurement -Raw $(if ($landscape) { $paperWidth } else { $paperHeight })
         margins = [pscustomobject][ordered]@{
             left = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 8))
             right = New-HwpMeasurement -Raw ([BitConverter]::ToInt32($Bytes, 12))

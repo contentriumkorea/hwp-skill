@@ -116,6 +116,8 @@ HWPX에 직접 기록합니다. 기존 V1 계획과 HWP 5.x 읽기는 유지합�
 
 | 항목 | 상태 | 설명 |
 |---|---|---|
+| HWTX 양식 입력 | 지원 | `inspect`에서 확인한 주소·원문을 기준으로 `fill-click-here` 등으로 수정해 새 HWPX에 저장 |
+| HWP/HWT 표 잘림 처리 | 조건부 | `convert-hwpx`에서 `-SplitTallTables`는 긴 표에 셀 단위 쪽 나누기를 허용하고 `-FitWideTables`는 제한된 표의 열 폭을 비례 조정 |
 | `silent` HWP/HWT 읽기·검사 | 지원 | HWP 5.x 본문·글꼴·문단·테두리·저장 줄·용지·표 구조 직접 판독, 한컴 불필요 |
 | `silent` HWPX 읽기·검사 | 지원 | ZIP/XML 직접 엔진 기반 |
 | `silent` 새 문서 HWPX 작성 | 지원 | 문단·표·필드·이미지·글꼴·문단/표 서식·용지 설정 직접 패키징 |

@@ -329,6 +329,20 @@ function New-TestTableHwpx {
 }
 
 Describe 'HWP 서식 리소스와 저장 레이아웃 복원' {
+    It '가로 문서의 저장 용지 치수와 표시 치수를 HWPX와 같은 기준으로 구분한다' {
+        $bytes = New-TestHwpPageDefinitionPayload
+        $bytes[36]=1
+        $page = & $script:portableModuleInfo {
+            param($Payload)
+            ConvertFrom-HwpPortablePageDefinitionPayload -Bytes $Payload -Index 0
+        } $bytes
+        $page.orientation | Should Be 'LANDSCAPE'
+        $page.paperWidth.raw | Should Be 59528
+        $page.paperHeight.raw | Should Be 84186
+        $page.width.raw | Should Be 84186
+        $page.height.raw | Should Be 59528
+        $page.margins.top.raw | Should Be 2835
+    }
     It 'DocInfo의 언어별 글꼴·테두리·글자 모양·문단 모양을 원시 참조와 함께 읽는다' {
         $docInfo = New-TestHwpDocInfoStream
 

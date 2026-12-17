@@ -21,6 +21,37 @@ function New-ColumnAuditXml {
 }
 
 Describe 'Independent HWP column transition audit' {
+    It 'matches exact native separator widths and rejects an unverified combination' {
+        foreach($pair in @(@(8,9,'DOUBLE_SLIM','0.7 mm'),@(4,1,'DASH_DOT','0.12 mm'))){
+            $records=New-ColumnAuditRecords
+            $records[5].payload[10]=$pair[0];$records[5].payload[11]=$pair[1]
+            $expected=Get-HwpColumnDefinitionsForAudit $records
+            $xml=New-ColumnAuditXml
+            $line=$xml.SelectSingleNode('//*[local-name()="colLine"]')
+            $line.SetAttribute('type',$pair[2]);$line.SetAttribute('width',$pair[3])
+            {Assert-HwpColumnNodesForAudit $xml $expected}|Should Not Throw
+            $line.SetAttribute('width','0.4 mm')
+            {Assert-HwpColumnNodesForAudit $xml $expected}|Should Throw
+            $records[5].payload[11]=15
+            {Get-HwpColumnDefinitionsForAudit $records}|Should Throw
+        }
+    }
+    It 'accepts only the canonical first-paragraph single-column cell reset' {
+        $records=New-ColumnAuditRecords
+        $inner=New-ColumnAuditRecords
+        $inner[0].level=2;$inner[1].level=3;$inner[2].level=3
+        $header=[pscustomobject]@{tagId=0x48;level=2;payload=[byte[]]::new(47)}
+        $rows=@($records[0..2]) + @($header) + @($inner[0..2])
+        $expected=Get-HwpColumnDefinitionsForAudit $rows
+        $expected[1].inCell | Should Be $true
+        $col='<hp:ctrl><hp:colPr type="NEWSPAPER" layout="LEFT" colCount="1" sameSz="1" sameGap="0"/></hp:ctrl>'
+        [xml]$xml='<s xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"><hp:p><hp:run>'+$col+'<hp:tbl><hp:tr><hp:tc><hp:subList><hp:p><hp:run>'+$col+'</hp:run></hp:p></hp:subList></hp:tc></hp:tr></hp:tbl></hp:run></hp:p></s>'
+        {Assert-HwpColumnNodesForAudit $xml $expected}|Should Not Throw
+        [xml]$bad=$xml.OuterXml.Replace('<hp:subList>','<hp:subList><hp:p/>')
+        {Assert-HwpColumnNodesForAudit $bad $expected}|Should Throw
+        $inner[2].payload[6]=1
+        {Get-HwpColumnDefinitionsForAudit $rows}|Should Throw
+    }
     It 'matches every transition including separator and anchor' {
         $expected=Get-HwpColumnDefinitionsForAudit (New-ColumnAuditRecords)
         $expected.Count | Should Be 3

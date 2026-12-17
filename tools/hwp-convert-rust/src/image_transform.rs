@@ -65,7 +65,10 @@ fn native(bytes: &[u8]) -> Result<Vec<Transform>, String> {
             }
             let i32at = |i| i32::from_le_bytes(data[i..i + 4].try_into().unwrap());
             if u32::from_le_bytes(data[16..20].try_into().unwrap()) != 65536
-                || u32::from_le_bytes(data[36..40].try_into().unwrap()) != 0x24080000
+                || !matches!(
+                    u32::from_le_bytes(data[36..40].try_into().unwrap()),
+                    0x24080000 | 0x00080000
+                )
                 || i16::from_le_bytes(data[40..42].try_into().unwrap()) != 0
                 || u16::from_le_bytes(data[50..52].try_into().unwrap()) != 1
             {

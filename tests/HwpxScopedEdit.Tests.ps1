@@ -189,13 +189,26 @@ Describe 'Bounded HWPX scoped editing' {
         $zip = [IO.Compression.ZipFile]::OpenRead($source)
         try { $names = @($zip.Entries.FullName) } finally { $zip.Dispose() }
         foreach ($name in $names) {
-            if ($name -eq 'Contents/section0.xml' -or $name -like 'Preview/*') { continue }
+            if ($name -in @('Contents/section0.xml','META-INF/container.xml') -or $name -like 'Preview/*') { continue }
             [Convert]::ToBase64String((Read-ScopedTestPart $output $name)) | Should Be ([Convert]::ToBase64String((Read-ScopedTestPart $source $name)))
         }
         $xml = Read-ScopedTestXml $output
         $xml.DocumentElement.GetAttribute('root','urn:scoped-test') | Should Be 'preserve'
         $xml.SelectSingleNode('//*[local-name()="extension"]').OuterXml | Should Be (Read-ScopedTestXml $source).SelectSingleNode('//*[local-name()="extension"]').OuterXml
         $xml.SelectSingleNode('//comment()').Value | Should Be 'keep this comment'
+    }
+
+    It 'removes stale preview declarations while retaining unrelated package roots and ODF entries' {
+        $manifest='<m:manifest xmlns:m="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><m:file-entry m:full-path="Contents/content.hpf"/><m:file-entry m:full-path="Preview/PrvText.txt"/></m:manifest>'
+        Set-ScopedTestPart $source 'META-INF/manifest.xml' ([Text.Encoding]::UTF8.GetBytes($manifest))
+        $result=Invoke-HwpxScopedEdit -LiteralPath $source -OutputPath $output -Plan (New-ScopedTestPlan)
+        $result.Status | Should Be 'PASS_WITH_WARNINGS'
+        foreach($part in @('META-INF/container.xml','META-INF/manifest.xml')){
+            $expected=Read-ScopedTestXml $source $part
+            foreach($n in @($expected.SelectNodes('//*[@*[local-name()="full-path" and starts-with(.,"Preview/")]]'))){$null=$n.ParentNode.RemoveChild($n)}
+            (Read-ScopedTestXml $output $part).DocumentElement.OuterXml | Should Be $expected.DocumentElement.OuterXml
+            $result.Data.ChangedParts | Should Contain $part
+        }
     }
 
     It 'addresses only direct paragraphs and direct runs and preserves other paragraph caches' {
@@ -292,7 +305,7 @@ Describe 'Bounded HWPX scoped editing' {
         }
     }
 
-    It 'blocks control-bearing runs for both text and character style changes' {
+    It 'blocks control-only runs for both text and character style changes' {
         foreach ($op in @(
             @{type='replace-run-text';sectionIndex=0;paragraphIndex=0;runIndex=0;text='New';expectedText=''},
             @{type='set-run-style';sectionIndex=0;paragraphIndex=0;runIndex=0;charPrIDRef='1'}
@@ -928,6 +941,35 @@ Describe 'Integrated HWPX table and cell authoring' {
         $edited=Invoke-HwpxScopedEdit -LiteralPath $second -OutputPath $third -Plan (New-ScopedTestPlan @(@{type='set-cell-content';address=$record.address;expectedText=$record.text;paragraphs=@(@{text='Re-edited from inspection'})}))
         ($edited.Errors -join '; ') | Should Be ''
         (Get-ScopedTestCell (Read-ScopedTestXml $third) 1 1).InnerText | Should Be 'Re-edited from inspection'
+    }
+
+    It 'enables pagination for an inline table with automatic and variable row heights without resizing it' {
+        $xml=Read-ScopedTestXml $source
+        $table=$xml.SelectSingleNode('//*[local-name()="tbl"]')
+        $table.SetAttribute('pageBreak','NONE')
+        $table.SetAttribute('textWrap','SQUARE')
+        $table.SelectSingleNode('*[local-name()="sz"]').SetAttribute('height','91000')
+        $pos=$table.SelectSingleNode('*[local-name()="pos"]')
+        $pos.SetAttribute('allowOverlap','1')
+        $pos.SetAttribute('affectLSpacing','1')
+        $dims=$table.SelectNodes('.//*[local-name()="cellSz"]')
+        $dims[0].SetAttribute('height','0')
+        $dims[1].SetAttribute('height','2738')
+        $expected=($dims|ForEach-Object {$_.OuterXml}) -join '|'
+        Set-ScopedTestPart $source 'Contents/section0.xml' ([Text.Encoding]::UTF8.GetBytes($xml.OuterXml))
+        $plan=New-ScopedTestPlan @(@{type='set-table-format';sectionIndex=0;tableIndex=0;pageBreak='CELL'})
+        $result=Invoke-HwpxScopedEdit -LiteralPath $source -OutputPath $output -Plan $plan
+        ($result.Errors -join ' ') | Should Be ''
+        $out=(Read-ScopedTestXml $output).SelectSingleNode('//*[local-name()="tbl"]')
+        $out.GetAttribute('pageBreak') | Should Be 'CELL'
+        $out.GetAttribute('textWrap') | Should Be 'TOP_AND_BOTTOM'
+        $anchor=$out.SelectSingleNode('*[local-name()="pos"]')
+        foreach($key in 'treatAsChar','allowOverlap','affectLSpacing'){$anchor.GetAttribute($key)|Should Be '0'}
+        $anchor.GetAttribute('flowWithText') | Should Be '1'
+        (($out.SelectNodes('.//*[local-name()="cellSz"]')|ForEach-Object {$_.OuterXml}) -join '|') | Should Be $expected
+        $pos.SetAttribute('vertOffset','450')
+        Set-ScopedTestPart $source 'Contents/section0.xml' ([Text.Encoding]::UTF8.GetBytes($xml.OuterXml))
+        Assert-ScopedTestBlocked $source ($output+'.bad.hwpx') $plan
     }
 
     It 'sets table dimensions header pagination and common cell styles with reused resources' {

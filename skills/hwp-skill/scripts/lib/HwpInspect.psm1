@@ -524,7 +524,18 @@ function Get-HwpxHeaderResources {
                 }
             }
         }
-        $brushNode = $fillNode.SelectSingleNode(".//*[local-name()='winBrush']")
+        $brushes=$fillNode.SelectNodes("./*[local-name()='fillBrush']/*")
+        $brushNode = $fillNode.SelectSingleNode("./*[local-name()='fillBrush']/*[local-name()='winBrush']")
+        $grad=$fillNode.SelectSingleNode("./*[local-name()='fillBrush']/*[local-name()='gradation']")
+        $imageBrush=$fillNode.SelectSingleNode("./*[local-name()='fillBrush']/*[local-name()='imgBrush']")
+        $img=$fillNode.SelectSingleNode("./*[local-name()='fillBrush']/*[local-name()='imgBrush']/*[local-name()='img']")
+        $diagonal=$fillNode.SelectSingleNode("./*[local-name()='diagonal']")
+        $slash=$fillNode.SelectSingleNode("./*[local-name()='slash']")
+        $backSlash=$fillNode.SelectSingleNode("./*[local-name()='backSlash']")
+        $alphaNode=if($null -ne $brushNode){$brushNode}elseif($null -ne $grad){$grad}else{$img}
+        $hatch=if($null -ne $brushNode){$brushNode.GetAttribute('hatchStyle')}else{''}
+        $pattern=[Array]::IndexOf([string[]]@('HORIZONTAL','VERTICAL','SLASH','BACK_SLASH','CROSS','CROSS_DIAGONAL'),$hatch)
+        if($hatch -and $pattern -lt 0){$pattern=-2}
         $faceColor = if ($null -eq $brushNode) { '' } else { Get-HwpxNodeAttribute -Node $brushNode -LocalName 'faceColor' }
         $borderFills.Add([pscustomobject][ordered]@{
             index = $borderFills.Count
@@ -533,21 +544,47 @@ function Get-HwpxHeaderResources {
             threeD = Get-HwpxNodeBooleanAttribute -Node $fillNode -LocalName 'threeD'
             shadow = Get-HwpxNodeBooleanAttribute -Node $fillNode -LocalName 'shadow'
             centerLine = (Get-HwpxNodeAttribute -Node $fillNode -LocalName 'centerLine') -ne 'NONE'
+            slash = if($null -ne $slash){Get-HwpxElementProperties $slash}else{$null}
+            backSlash = if($null -ne $backSlash){Get-HwpxElementProperties $backSlash}else{$null}
+            diagonal = if($null -ne $diagonal){[pscustomobject]@{
+                type = $diagonal.GetAttribute('type')
+                widthMm = Get-HwpxBorderWidthMillimeter -Value $diagonal.GetAttribute('width')
+                color = $diagonal.GetAttribute('color')
+            }}else{$null}
             borders = [pscustomobject]$borders
             fill = [pscustomobject][ordered]@{
                 typeRaw = $null
-                types = if ([string]::IsNullOrWhiteSpace($faceColor) -or $faceColor -eq 'none') { @() } else { @('SOLID') }
-                solid = if ([string]::IsNullOrWhiteSpace($faceColor) -or $faceColor -eq 'none') { $null } else {
+                alpha = if($null -ne $alphaNode){Get-HwpxNodeIntegerAttribute $alphaNode 'alpha'}else{0}
+                brushCount = $brushes.Count
+                types = @(if ($null -ne $brushNode -and ($hatch -or ($faceColor -and $faceColor -ine 'none'))) {'SOLID'}
+                          if ($null -ne $grad){'GRADIENT'}
+                          if ($null -ne $imageBrush){'IMAGE'})
+                solid = if (-not $hatch -and ([string]::IsNullOrWhiteSpace($faceColor) -or $faceColor -eq 'none')) { $null } else {
                     [pscustomobject][ordered]@{
                         backgroundColorRaw = $null
                         backgroundColor = $faceColor
                         patternColorRaw = $null
                         patternColor = if ($null -eq $brushNode) { '' } else { Get-HwpxNodeAttribute -Node $brushNode -LocalName 'hatchColor' }
-                        patternType = $null
+                        patternType = $pattern
+                        hatchStyle = $hatch
                     }
                 }
-                gradient = $null
-                image = $null
+                gradient = if($null -eq $grad){$null}else{[pscustomobject][ordered]@{
+                    type = $grad.GetAttribute('type')
+                    angle = Get-HwpxNodeIntegerAttribute $grad 'angle'
+                    centerX = Get-HwpxNodeIntegerAttribute $grad 'centerX'
+                    centerY = Get-HwpxNodeIntegerAttribute $grad 'centerY'
+                    blur = Get-HwpxNodeIntegerAttribute $grad 'step'
+                    stepCenter = Get-HwpxNodeIntegerAttribute $grad 'stepCenter'
+                    colorCount = Get-HwpxNodeIntegerAttribute $grad 'colorNum'
+                    colors = @($grad.SelectNodes("./*[local-name()='color']")|ForEach-Object {$_.GetAttribute('value')})
+                    positions = @($grad.SelectNodes("./*[local-name()='color'][@pos or @position]")|ForEach-Object {Get-HwpxElementProperties $_})
+                    childCount = $grad.SelectNodes('*').Count
+                }}
+                image = if($null -eq $imageBrush){$null}else{[pscustomobject][ordered]@{
+                    mode = $imageBrush.GetAttribute('mode')
+                    source = if($null -ne $img){Get-HwpxElementProperties $img}else{$null}
+                }}
             }
         })
     }
@@ -632,6 +669,14 @@ function Get-HwpxHeaderResources {
             indent = New-HwpxMeasurement -Raw $marginValues.indent -StorageScale $marginInfo.StorageScale
             tabDefinitionId = Get-HwpxNodeIntegerAttribute -Node $shapeNode -LocalName 'tabPrIDRef'
             borderFillId = if ($null -eq $borderNode) { 0 } else { Get-HwpxNodeIntegerAttribute -Node $borderNode -LocalName 'borderFillIDRef' }
+            borderConnect = $null -ne $borderNode -and (Get-HwpxNodeBooleanAttribute -Node $borderNode -LocalName 'connect')
+            borderIgnoreMargin = $null -ne $borderNode -and (Get-HwpxNodeBooleanAttribute -Node $borderNode -LocalName 'ignoreMargin')
+            borderOffsets = [pscustomobject]@{
+                left = New-HwpxMeasurement -Raw $(if ($borderNode) { Get-HwpxNodeIntegerAttribute $borderNode 'offsetLeft' } else { 0 })
+                right = New-HwpxMeasurement -Raw $(if ($borderNode) { Get-HwpxNodeIntegerAttribute $borderNode 'offsetRight' } else { 0 })
+                top = New-HwpxMeasurement -Raw $(if ($borderNode) { Get-HwpxNodeIntegerAttribute $borderNode 'offsetTop' } else { 0 })
+                bottom = New-HwpxMeasurement -Raw $(if ($borderNode) { Get-HwpxNodeIntegerAttribute $borderNode 'offsetBottom' } else { 0 })
+            }
             lineSpacing = [pscustomobject][ordered]@{
                 typeCode = $null; type = $lineType; value = $lineValue; unit = $lineUnit
                 measurement = if ($lineUnit -ceq 'HWPUNIT' -and $lineType -cin @('FIXED','AT_LEAST','BETWEEN_LINES')) {
@@ -764,14 +809,28 @@ function Get-HwpxSectionLayoutData {
         $charRuns = [Collections.Generic.List[object]]::new()
         $runTextPosition = 0
         foreach ($run in @($paragraph.SelectNodes("./*[local-name()='run']"))) {
-            $charRuns.Add([pscustomobject][ordered]@{
+            $runText = Get-HwpxRunText -Run $run -Paragraph $paragraph
+            $runInfo = [ordered]@{
                 index = $charRuns.Count
-                text = Get-HwpxRunText -Run $run -Paragraph $paragraph
+                text = $runText
                 address = New-HwpxNodeAddress $run $SectionName $SourceSha256 -NodeOrdinals $NodeOrdinals
                 start = $runTextPosition
                 charShapeId = Get-HwpxNodeIntegerAttribute -Node $run -LocalName 'charPrIDRef'
-            })
-            $runTextPosition += (Get-HwpxRunText -Run $run -Paragraph $paragraph).Length
+            }
+            if ($run.ChildNodes.Count -gt 1 -or ($run.HasChildNodes -and $run.FirstChild.ChildNodes.Count -gt 1)) {
+                $parts = [Collections.Generic.List[object]]::new()
+                foreach ($t in $run.ChildNodes) {
+                    if ($t.LocalName -cne 't' -or $t.NamespaceURI -cne 'http://www.hancom.co.kr/hwpml/2011/paragraph') { continue }
+                    foreach ($leaf in $t.ChildNodes) {
+                        if ($leaf.NodeType -in @('Text','CDATA','Whitespace','SignificantWhitespace')) {
+                            $parts.Add([pscustomobject]@{partIndex=$parts.Count;text=$leaf.Value})
+                        }
+                    }
+                }
+                if ($parts.Count -gt 0) { $runInfo.textParts=@($parts) }
+            }
+            $charRuns.Add([pscustomobject]$runInfo)
+            $runTextPosition += $runText.Length
         }
         $lineSegments = [Collections.Generic.List[object]]::new()
         foreach ($segment in @($paragraph.SelectNodes("./*[local-name()='linesegarray']/*[local-name()='lineseg']"))) {
@@ -1116,12 +1175,18 @@ function Get-HwpxSectionData {
         ellipse = 'ellipse'
         line = 'line'
         bookmark = 'bookmark'
+        compose = 'compose'
+        dutmal = 'dutmal'
+        indexmark = 'indexmark'
+        autoNum = 'autoNum'
         pageNum = 'pageNum'
     }
+    $fieldControls=[Collections.Generic.Dictionary[Xml.XmlNode,object]]::new()
     foreach ($node in @($Document.SelectNodes(
         "//*[local-name()='tbl' or local-name()='pic' or local-name()='fieldBegin' or " +
         "local-name()='equation' or local-name()='footNote' or local-name()='endNote' or " +
-        "local-name()='header' or local-name()='footer' or local-name()='rect' or local-name()='ellipse' or local-name()='line' or local-name()='bookmark' or local-name()='pageNum']"
+        "local-name()='header' or local-name()='footer' or local-name()='rect' or local-name()='ellipse' or local-name()='line' or local-name()='bookmark' or " +
+        "local-name()='compose' or local-name()='dutmal' or local-name()='indexmark' or local-name()='autoNum' or local-name()='pageNum']"
     ))) {
         $controls.Add([pscustomobject]@{
             index = $Controls.Count
@@ -1133,6 +1198,7 @@ function Get-HwpxSectionData {
             source = 'hwpx-package'
             properties = Get-HwpxElementProperties $node
         })
+        if ($node.LocalName -ceq 'fieldBegin') { $fieldControls[$node]=$controls[$controls.Count-1] }
     }
 
     $activeFields = [Collections.Generic.List[object]]::new()
@@ -1142,6 +1208,7 @@ function Get-HwpxSectionData {
     foreach ($node in $fieldNodes) {
         if ($node.LocalName -eq 'fieldBegin') {
             $activeFields.Add([pscustomobject]@{
+                Begin = $node
                 Id = Get-HwpxNodeAttribute -Node $node -LocalName 'id'
                 Name = Get-HwpxNodeAttribute -Node $node -LocalName 'name'
                 Text = [Text.StringBuilder]::new()
@@ -1173,6 +1240,9 @@ function Get-HwpxSectionData {
 
         $completed = $activeFields[$matchingIndex]
         $activeFields.RemoveAt($matchingIndex)
+        if ($fieldControls.ContainsKey($completed.Begin)) {
+            $fieldControls[$completed.Begin] | Add-Member NoteProperty displayText ($completed.Text.ToString())
+        }
         if (-not [string]::IsNullOrWhiteSpace($completed.Name) -and -not $FieldMap.Contains($completed.Name)) {
             $FieldMap.Add($completed.Name, $completed.Text.ToString())
         }
@@ -1366,6 +1436,9 @@ function Get-HwpxPackageInspection {
                     paragraphStartIndex = $layoutParagraphs.Count - @($layoutData.Paragraphs).Count
                     paragraphCount = @($layoutData.Paragraphs).Count
                     pageDefinitions = @($layoutData.PageDefinitions)
+                    sectionOptions = @($document.SelectNodes("//*[local-name()='secPr' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {Get-HwpxElementProperties $_})
+                    startNumbers = @($document.SelectNodes("//*[local-name()='secPr']/*[local-name()='startNum' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {Get-HwpxElementProperties $_})
+                    visibility = @($document.SelectNodes("//*[local-name()='secPr']/*[local-name()='visibility' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {Get-HwpxElementProperties $_})
                     columns = @($document.SelectNodes("//*[local-name()='colPr']") | ForEach-Object {Get-HwpxElementProperties $_})
                     pageBorders = @($document.SelectNodes("//*[local-name()='pageBorderFill']") | ForEach-Object {Get-HwpxElementProperties $_})
                     noteDefinitions = @($document.SelectNodes("//*[local-name()='secPr' and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']/*[(local-name()='footNotePr' or local-name()='endNotePr') and namespace-uri()='http://www.hancom.co.kr/hwpml/2011/paragraph']") | ForEach-Object {

@@ -70,7 +70,7 @@ fn flag(e: &BytesStart<'_>, name: &str) -> Result<bool, String> {
     }
 }
 
-const UNDERLINE_SHAPES: [&str; 12] = [
+const UNDERLINE_SHAPES: [&str; 16] = [
     "SOLID",
     "DOT",
     "DASH",
@@ -83,6 +83,10 @@ const UNDERLINE_SHAPES: [&str; 12] = [
     "THICK_SLIM",
     "SLIM_THICK_SLIM",
     "WAVE",
+    "DOUBLEWAVE",
+    "THICK3D",
+    "THICKREV3D",
+    "3D",
 ];
 
 fn xml_underline(e: &BytesStart<'_>) -> Result<Underline, String> {
@@ -110,8 +114,13 @@ fn xml_underline(e: &BytesStart<'_>) -> Result<Underline, String> {
 
 fn xml_strikeout(e: &BytesStart<'_>) -> Result<Option<Strikeout>, String> {
     let name = attribute(e, "shape")?;
-    if name == "NONE" { return Ok(None); }
-    let shape = UNDERLINE_SHAPES.iter().position(|s| *s == name).ok_or("Unsupported HWPX strikeout shape")? as u8;
+    if name == "NONE" {
+        return Ok(None);
+    }
+    let shape = UNDERLINE_SHAPES
+        .iter()
+        .position(|s| *s == name)
+        .ok_or("Unsupported HWPX strikeout shape")? as u8;
     let color = xml_color(&attribute(e, "color")?)?.ok_or("Missing HWPX strikeout color")?;
     Ok(Some(Strikeout { shape, color }))
 }
@@ -189,13 +198,22 @@ pub(crate) fn native(bytes: &[u8]) -> Result<Vec<Font>, String> {
             0 => None,
             1 if p.len() >= 74 => {
                 let raw = u32::from_le_bytes(p[70..74].try_into().unwrap());
-                if raw & 0xff00_0000 != 0 { return Err("Unsupported HWP strikeout color".into()); }
-                Some(Strikeout { shape: ((flags >> 26) & 15) as u8, color: native_color(&p[70..74]).ok_or("Missing HWP strikeout color")? })
+                if raw & 0xff00_0000 != 0 {
+                    return Err("Unsupported HWP strikeout color".into());
+                }
+                Some(Strikeout {
+                    shape: ((flags >> 26) & 15) as u8,
+                    color: native_color(&p[70..74]).ok_or("Missing HWP strikeout color")?,
+                })
             }
             _ => return Err("Unsupported HWP strikeout properties".into()),
         };
         let raw_underline = ((flags >> 2) & 3) as u8;
-        let underline_kind = if strikeout.is_some() && raw_underline == 2 { 0 } else { raw_underline };
+        let underline_kind = if strikeout.is_some() && raw_underline == 2 {
+            0
+        } else {
+            raw_underline
+        };
         result.push(Font {
             names,
             height: i32::from_le_bytes(p[42..46].try_into().unwrap()),
@@ -449,7 +467,14 @@ mod tests {
     use super::*;
     #[test]
     fn parses_canonical_compound_underline_shapes() {
-        for (name, expected) in [("DOT", 1), ("DASH", 2), ("DOUBLE_SLIM", 7), ("SLIM_THICK", 8), ("THICK_SLIM", 9), ("SLIM_THICK_SLIM", 10)] {
+        for (name, expected) in [
+            ("DOT", 1),
+            ("DASH", 2),
+            ("DOUBLE_SLIM", 7),
+            ("SLIM_THICK", 8),
+            ("THICK_SLIM", 9),
+            ("SLIM_THICK_SLIM", 10),
+        ] {
             let xml = format!("<underline type=\"BOTTOM\" shape=\"{name}\" color=\"#000000\"/>");
             let mut reader = Reader::from_str(&xml);
             match reader.read_event().unwrap() {
@@ -457,7 +482,8 @@ mod tests {
                 _ => panic!("expected underline element"),
             }
         }
-        let mut reader = Reader::from_str("<underline type=\"BOTTOM\" shape=\"DOUBLE\" color=\"#000000\"/>");
+        let mut reader =
+            Reader::from_str("<underline type=\"BOTTOM\" shape=\"DOUBLE\" color=\"#000000\"/>");
         match reader.read_event().unwrap() {
             Event::Empty(e) => assert!(xml_underline(&e).is_err()),
             _ => panic!("expected underline element"),
@@ -520,18 +546,35 @@ mod tests {
         for (code, xml_shape) in [(1u32, "DOT"), (2, "DASH"), (10, "SLIM_THICK_SLIM")] {
             let mut changed = doc.clone();
             let offset = changed.len() - shape.len() + 46;
-            changed[offset..offset + 4].copy_from_slice(&((flags & !(15 << 4)) | (code << 4)).to_le_bytes());
+            changed[offset..offset + 4]
+                .copy_from_slice(&((flags & !(15 << 4)) | (code << 4)).to_le_bytes());
             let matching = header.replace("shape=\"WAVE\"", &format!("shape=\"{xml_shape}\""));
-            assert_eq!(native(&changed).unwrap()[0], hwpx(matching.as_bytes()).unwrap()[&0]);
+            assert_eq!(
+                native(&changed).unwrap()[0],
+                hwpx(matching.as_bytes()).unwrap()[&0]
+            );
         }
         let mut strike_doc = doc.clone();
         let offset = strike_doc.len() - shape.len() + 46;
-        strike_doc[offset..offset + 4].copy_from_slice(&(flags | (1 << 18) | (1 << 26)).to_le_bytes());
-        let matching = header.replace("strikeout shape=\"NONE\" color=\"#000000\"", "strikeout shape=\"DOT\" color=\"#0000FF\"");
-        assert_eq!(native(&strike_doc).unwrap()[0], hwpx(matching.as_bytes()).unwrap()[&0]);
+        strike_doc[offset..offset + 4]
+            .copy_from_slice(&(flags | (1 << 18) | (1 << 26)).to_le_bytes());
+        let matching = header.replace(
+            "strikeout shape=\"NONE\" color=\"#000000\"",
+            "strikeout shape=\"DOT\" color=\"#0000FF\"",
+        );
+        assert_eq!(
+            native(&strike_doc).unwrap()[0],
+            hwpx(matching.as_bytes()).unwrap()[&0]
+        );
         let wrong = matching.replace("strikeout shape=\"DOT\"", "strikeout shape=\"DASH\"");
-        assert_ne!(native(&strike_doc).unwrap()[0], hwpx(wrong.as_bytes()).unwrap()[&0]);
+        assert_ne!(
+            native(&strike_doc).unwrap()[0],
+            hwpx(wrong.as_bytes()).unwrap()[&0]
+        );
         strike_doc[offset..offset + 4].copy_from_slice(&(flags | (2 << 18)).to_le_bytes());
-        assert_eq!(native(&strike_doc).unwrap_err(), "Unsupported HWP strikeout properties");
+        assert_eq!(
+            native(&strike_doc).unwrap_err(),
+            "Unsupported HWP strikeout properties"
+        );
     }
 }

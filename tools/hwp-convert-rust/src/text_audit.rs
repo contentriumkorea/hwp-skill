@@ -53,7 +53,17 @@ fn native_text(bytes: &[u8]) -> Result<Vec<u16>, String> {
     Ok(out)
 }
 
-fn native_paragraphs(bytes: &[u8]) -> Result<Vec<Vec<u16>>, String> {
+#[derive(Default)]
+struct SectionFeatures {
+    fields: bool,
+    lines: bool,
+    rectangles: bool,
+}
+
+fn native_paragraphs(
+    bytes: &[u8],
+    features: &mut SectionFeatures,
+) -> Result<Vec<Vec<u16>>, String> {
     let mut out: Vec<Vec<u16>> = Vec::new();
     let mut offset = 0usize;
     let mut has_text = false;
@@ -91,6 +101,14 @@ fn native_paragraphs(bytes: &[u8]) -> Result<Vec<Vec<u16>>, String> {
                 *out.last_mut().unwrap() = native_text(&bytes[offset..end])?;
                 has_text = true;
             }
+            0x47 => {
+                let b = &bytes[offset..end];
+                features.fields |=
+                    matches!(b.get(..4), Some(b"rsu%" | b"tdd%" | b"etd%" | b"klc%"))
+                        || crate::inline_marks::supported(b);
+            }
+            0x4e => features.lines = true,
+            0x4f => features.rectangles = true,
             _ => {}
         }
         offset = end;
@@ -172,9 +190,21 @@ fn xml_paragraphs(bytes: &[u8]) -> Result<Vec<Vec<u16>>, String> {
             {
                 out[*stack.last().unwrap()].push(10)
             }
-            Event::Empty(e) if text_depth > 0 && !stack.is_empty() && e.local_name().as_ref() == "nbSpace" => out[*stack.last().unwrap()].push(30),
-            Event::Empty(e) if text_depth > 0 && !stack.is_empty() && e.local_name().as_ref() == "fwSpace" => out[*stack.last().unwrap()].push(31),
-            Event::Empty(e) if text_depth > 0 && !stack.is_empty() && e.local_name().as_ref() == "hypen" => out[*stack.last().unwrap()].push(24),
+            Event::Empty(e)
+                if text_depth > 0 && !stack.is_empty() && e.local_name().as_ref() == "nbSpace" =>
+            {
+                out[*stack.last().unwrap()].push(30)
+            }
+            Event::Empty(e)
+                if text_depth > 0 && !stack.is_empty() && e.local_name().as_ref() == "fwSpace" =>
+            {
+                out[*stack.last().unwrap()].push(31)
+            }
+            Event::Empty(e)
+                if text_depth > 0 && !stack.is_empty() && e.local_name().as_ref() == "hypen" =>
+            {
+                out[*stack.last().unwrap()].push(24)
+            }
             Event::Start(_) | Event::Empty(_) if text_depth > 0 => {
                 return Err("Unverified HWPX inline text element".into())
             }
@@ -189,7 +219,10 @@ fn xml_paragraphs(bytes: &[u8]) -> Result<Vec<Vec<u16>>, String> {
     Ok(out)
 }
 
-pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), String> {
+pub(crate) fn compare(
+    source: &[u8],
+    target: &[u8],
+) -> Result<(bool, usize, bool, bool, bool), String> {
     let mut compound =
         cfb::CompoundFile::open(Cursor::new(source)).map_err(|_| "Invalid HWP compound file")?;
     let header = read_bounded(
@@ -214,6 +247,12 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), Str
         raw_info
     };
     let mut sections: Vec<(usize, String)> = Vec::new();
+    if crate::paragraph_audit::records(&docinfo)?
+        .iter()
+        .any(|(tag, _)| matches!(tag, 0x60 | 0x61))
+    {
+        return Err("Tracked HWP revision records cannot be preserved".into());
+    }
     for entry in compound
         .read_storage("/BodyText")
         .map_err(|_| "Missing HWP body")?
@@ -243,6 +282,8 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), Str
         return Err("Too many HWPX archive entries".into());
     }
     let assets = crate::image_assets::compare(&mut compound, &docinfo, compressed, &mut zip)?;
+    let mut field_ids = std::collections::HashSet::new();
+    let mut marks = 0usize;
     let mut pictures = crate::image_refs::Seen::default();
     let mut names = std::collections::HashMap::<String, usize>::new();
     let mut header_count = 0usize;
@@ -269,12 +310,18 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), Str
         LIMIT,
     )?;
     auto_spacing::verify(&docinfo, &target_header)?;
+    crate::char_effects::process(&docinfo, &target_header, false)?;
+    let brushes = crate::image_brush::compare(&docinfo, &target_header, &assets)?;
+    let image_fills = !brushes.is_empty();
+    pictures.include_brushes(brushes);
     let paragraph_styles = crate::paragraph_audit::Styles::parse(&docinfo, &target_header)?;
     let wrap_styles = crate::wrap_audit::Styles::parse(&docinfo, &target_header)?;
     let spacing_styles = crate::spacing_audit::Styles::parse(&docinfo, &target_header)?;
     let font_styles = crate::font_audit::Styles::parse(&docinfo, &target_header)?;
-    let mut has_hyphen=false;
-    let mut transient_cells=0usize;
+    let mut has_hyphen = false;
+    let mut transient_cells = 0usize;
+    let mut has_lines = false;
+    let mut has_rectangles = false;
     for (index, path) in sections {
         let raw = read_bounded(
             compound
@@ -287,8 +334,9 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), Str
         } else {
             raw
         };
-        let source_paras = native_paragraphs(&body)?;
-        has_hyphen |= source_paras.iter().any(|p|p.contains(&24));
+        let mut features = SectionFeatures::default();
+        let source_paras = native_paragraphs(&body, &mut features)?;
+        has_hyphen |= source_paras.iter().any(|p| p.contains(&24));
         let name = format!("Contents/section{index}.xml");
         let matches = names.get(&name).copied().unwrap_or(0);
         if matches != 1 {
@@ -299,6 +347,12 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), Str
             LIMIT,
         )?;
         crate::section_presentation::compare_section(&body, &xml)?;
+        if features.fields {
+            let fields = crate::dynamic_fields::source(&body, &mut field_ids, &mut marks)?;
+            if !fields.is_empty() {
+                crate::dynamic_fields::process(&xml, &fields, false)?;
+            }
+        }
         let target_paras = xml_paragraphs(&xml)?;
         if source_paras != target_paras {
             return Err("HWP and HWPX paragraph text differs".into());
@@ -311,16 +365,35 @@ pub(crate) fn compare(source: &[u8], target: &[u8]) -> Result<(bool, usize), Str
         wrap_styles.compare_section(&body, &xml)?;
         spacing_styles.compare_section(&body, &xml)?;
         font_styles.compare_section(&body, &xml)?;
-        pictures.compare_section(&body, &xml, &assets)?;
-        crate::image_geometry::compare_section(&body, &xml)?;
-        crate::image_transform::compare_section(&body, &xml)?;
-        crate::image_placement::compare_section(&body, &xml)?;
+        if features.rectangles {
+            let rect = crate::rectangle::source(&body)?.ok_or("Missing HWP rectangle")?;
+            crate::rectangle::process(&xml, &rect, false)?;
+            has_rectangles = true;
+        } else if !features.lines {
+            pictures.compare_section(&body, &xml, &assets)?;
+            crate::image_geometry::compare_section(&body, &xml)?;
+            crate::image_transform::compare_section(&body, &xml)?;
+            crate::image_placement::compare_section(&body, &xml)?;
+        } else {
+            let lines = crate::horizontal_line::source(&body)?;
+            crate::horizontal_line::process(&xml, &lines, false)?;
+            has_lines = true;
+        }
         crate::table_margin_audit::compare_section(&body, &xml)?;
         crate::table_placement_audit::compare_section(&body, &xml)?;
-        transient_cells=transient_cells.checked_add(crate::table_audit::compare_section(&body, &xml)?).ok_or("Too many transient table cells")?;
+        crate::table_zones::verify(&body, &xml)?;
+        transient_cells = transient_cells
+            .checked_add(crate::table_audit::compare_section(&body, &xml)?)
+            .ok_or("Too many transient table cells")?;
     }
     pictures.finish(&assets)?;
-    Ok((has_hyphen, transient_cells))
+    Ok((
+        has_hyphen,
+        transient_cells,
+        image_fills,
+        has_lines,
+        has_rectangles,
+    ))
 }
 
 #[cfg(test)]
@@ -385,21 +458,33 @@ mod tests {
     }
     #[test]
     fn checks_special_spaces_by_kind_and_position() {
-        let source=native_text(&[b'A',0,30,0,b'B',0,31,0,b'C',0]).unwrap();
-        let same=xml_paragraphs(br#"<s><p><t>A<nbSpace/>B<fwSpace/>C</t></p></s>"#).unwrap();
-        assert_eq!(source,same[0]);
-        let exchanged=xml_paragraphs(br#"<s><p><t>A<fwSpace/>B<nbSpace/>C</t></p></s>"#).unwrap();
-        assert_ne!(source,exchanged[0]);
-        let plain=xml_paragraphs(br#"<s><p><t>A B C</t></p></s>"#).unwrap();assert_ne!(source,plain[0]);
-        assert_ne!(native_text(&[24,0]).unwrap(),xml_paragraphs(br#"<s><p><t><nbSpace/></t></p></s>"#).unwrap()[0]);
-        assert_eq!(native_text(&[24,0]).unwrap(),xml_paragraphs(br#"<s><p><t><hypen/></t></p></s>"#).unwrap()[0]);
-        assert_ne!(native_text(&[24,0]).unwrap(),xml_paragraphs(br#"<s><p><t>-</t></p></s>"#).unwrap()[0]);
+        let source = native_text(&[b'A', 0, 30, 0, b'B', 0, 31, 0, b'C', 0]).unwrap();
+        let same = xml_paragraphs(br#"<s><p><t>A<nbSpace/>B<fwSpace/>C</t></p></s>"#).unwrap();
+        assert_eq!(source, same[0]);
+        let exchanged = xml_paragraphs(br#"<s><p><t>A<fwSpace/>B<nbSpace/>C</t></p></s>"#).unwrap();
+        assert_ne!(source, exchanged[0]);
+        let plain = xml_paragraphs(br#"<s><p><t>A B C</t></p></s>"#).unwrap();
+        assert_ne!(source, plain[0]);
+        assert_ne!(
+            native_text(&[24, 0]).unwrap(),
+            xml_paragraphs(br#"<s><p><t><nbSpace/></t></p></s>"#).unwrap()[0]
+        );
+        assert_eq!(
+            native_text(&[24, 0]).unwrap(),
+            xml_paragraphs(br#"<s><p><t><hypen/></t></p></s>"#).unwrap()[0]
+        );
+        assert_ne!(
+            native_text(&[24, 0]).unwrap(),
+            xml_paragraphs(br#"<s><p><t>-</t></p></s>"#).unwrap()[0]
+        );
     }
     #[test]
     fn native_to_hwpx_comparison_rejects_modified_field_value() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let changed = rewrite_section(&converted.bytes, |text| {
             assert!(text.contains("시험 담당자"));
@@ -410,8 +495,10 @@ mod tests {
     #[test]
     fn native_to_hwpx_comparison_rejects_table_geometry_change() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let changed = rewrite_section(&converted.bytes, |text| {
             let needle = "<hp:cellSz width=\"25230\"";
@@ -435,8 +522,10 @@ mod tests {
     #[test]
     fn native_to_hwpx_comparison_rejects_page_changes() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         for (old, new) in [
             ("landscape=\"WIDELY\"", "landscape=\"NARROWLY\""),
@@ -463,8 +552,10 @@ mod tests {
     #[test]
     fn native_to_hwpx_comparison_rejects_changed_paragraph_break() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let changed = rewrite_section(&converted.bytes, |text| {
             assert!(text.contains("pageBreak=\"0\""));
@@ -478,8 +569,10 @@ mod tests {
     #[test]
     fn native_to_hwpx_comparison_rejects_changed_table_outer_margin() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let changed = rewrite_section(&converted.bytes, |text| {
             let start = text.find("<hp:outMargin left=\"").unwrap() + "<hp:outMargin left=\"".len();
@@ -487,13 +580,18 @@ mod tests {
             let replacement = text[start..end].parse::<u32>().unwrap() + 1;
             format!("{}{replacement}{}", &text[..start], &text[end..])
         });
-        assert_eq!(compare(source, &changed).unwrap_err(), "HWP and HWPX table outer margins differ");
+        assert_eq!(
+            compare(source, &changed).unwrap_err(),
+            "HWP and HWPX table outer margins differ"
+        );
     }
     #[test]
     fn native_to_hwpx_comparison_rejects_changed_paragraph_alignment() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let mut zip = zip::ZipArchive::new(Cursor::new(&converted.bytes)).unwrap();
         let mut section = String::new();
@@ -525,8 +623,10 @@ mod tests {
     #[test]
     fn native_to_hwpx_comparison_rejects_changed_line_spacing() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let mut zip = zip::ZipArchive::new(Cursor::new(&converted.bytes)).unwrap();
         let mut section = String::new();
@@ -554,30 +654,48 @@ mod tests {
     #[test]
     fn native_to_hwpx_comparison_rejects_changed_word_wrap() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let mut zip = zip::ZipArchive::new(Cursor::new(&converted.bytes)).unwrap();
-        let mut section=String::new();zip.by_name("Contents/section0.xml").unwrap().read_to_string(&mut section).unwrap();
-        let start=section.find("paraPrIDRef=\"").unwrap()+"paraPrIDRef=\"".len();
-        let end=section[start..].find('"').unwrap()+start;let style_id=&section[start..end];
+        let mut section = String::new();
+        zip.by_name("Contents/section0.xml")
+            .unwrap()
+            .read_to_string(&mut section)
+            .unwrap();
+        let start = section.find("paraPrIDRef=\"").unwrap() + "paraPrIDRef=\"".len();
+        let end = section[start..].find('"').unwrap() + start;
+        let style_id = &section[start..end];
         for attr in ["breakLatinWord", "breakNonLatinWord"] {
-            let changed=rewrite_entry(&converted.bytes,"Contents/header.xml",|text|{
-                let marker=format!("<hh:paraPr id=\"{style_id}\"");let style=text.find(&marker).unwrap();
-                let setting=text[style..].find("<hh:breakSetting ").unwrap()+style;
-                let name=format!("{attr}=\"");let start=text[setting..].find(&name).unwrap()+setting+name.len();
-                let end=text[start..].find('"').unwrap()+start;
-                let new=if &text[start..end]=="KEEP_WORD" {"BREAK_WORD"}else{"KEEP_WORD"};
-                format!("{}{new}{}",&text[..start],&text[end..])
+            let changed = rewrite_entry(&converted.bytes, "Contents/header.xml", |text| {
+                let marker = format!("<hh:paraPr id=\"{style_id}\"");
+                let style = text.find(&marker).unwrap();
+                let setting = text[style..].find("<hh:breakSetting ").unwrap() + style;
+                let name = format!("{attr}=\"");
+                let start = text[setting..].find(&name).unwrap() + setting + name.len();
+                let end = text[start..].find('"').unwrap() + start;
+                let new = if &text[start..end] == "KEEP_WORD" {
+                    "BREAK_WORD"
+                } else {
+                    "KEEP_WORD"
+                };
+                format!("{}{new}{}", &text[..start], &text[end..])
             });
-            assert_eq!(compare(source,&changed).unwrap_err(),"HWP and HWPX paragraph wrap differs");
+            assert_eq!(
+                compare(source, &changed).unwrap_err(),
+                "HWP and HWPX paragraph wrap differs"
+            );
         }
     }
     #[test]
     fn native_to_hwpx_comparison_rejects_changed_font_height_and_name() {
         let source = include_bytes!("../../../tests/fixtures/source/native-fixture.hwp");
-        let mut converted = hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
-        converted.bytes = crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
+        let mut converted =
+            hwpforge_convert::ops::convert_hwp5(source, &Default::default()).unwrap();
+        converted.bytes =
+            crate::table_placement_patch::patch_archive(source, &converted.bytes).unwrap();
         compare(source, &converted.bytes).unwrap();
         let mut zip = zip::ZipArchive::new(Cursor::new(&converted.bytes)).unwrap();
         let mut section = String::new();
@@ -596,7 +714,9 @@ mod tests {
             let new = text[start..end].parse::<u32>().unwrap() + 1;
             format!("{}{new}{}", &text[..start], &text[end..])
         });
-        assert!(compare(source, &height_change).unwrap_err().starts_with("HWP and HWPX font properties differ: height;"));
+        assert!(compare(source, &height_change)
+            .unwrap_err()
+            .starts_with("HWP and HWPX font properties differ: height;"));
         let name_change = rewrite_entry(&converted.bytes, "Contents/header.xml", |text| {
             let marker = format!("<hh:charPr id=\"{style_id}\"");
             let style = text.find(&marker).unwrap();
@@ -612,7 +732,9 @@ mod tests {
             let end = text[start..].find('"').unwrap() + start;
             format!("{}ChangedFont{}", &text[..start], &text[end..])
         });
-        assert!(compare(source, &name_change).unwrap_err().starts_with("HWP and HWPX font properties differ: names;"));
+        assert!(compare(source, &name_change)
+            .unwrap_err()
+            .starts_with("HWP and HWPX font properties differ: names;"));
         let color_change = rewrite_entry(&converted.bytes, "Contents/header.xml", |text| {
             let marker = format!("<hh:charPr id=\"{style_id}\"");
             let style = text.find(&marker).unwrap();
@@ -625,7 +747,9 @@ mod tests {
             };
             format!("{}{color}{}", &text[..start], &text[end..])
         });
-        assert!(compare(source, &color_change).unwrap_err().starts_with("HWP and HWPX font properties differ: text_color;"));
+        assert!(compare(source, &color_change)
+            .unwrap_err()
+            .starts_with("HWP and HWPX font properties differ: text_color;"));
         let underline_change = rewrite_entry(&converted.bytes, "Contents/header.xml", |text| {
             let marker = format!("<hh:charPr id=\"{style_id}\"");
             let style = text.find(&marker).unwrap();
@@ -640,6 +764,8 @@ mod tests {
             };
             format!("{}{kind}{}", &text[..start], &text[end..])
         });
-        assert!(compare(source, &underline_change).unwrap_err().starts_with("HWP and HWPX font properties differ: underline;"));
+        assert!(compare(source, &underline_change)
+            .unwrap_err()
+            .starts_with("HWP and HWPX font properties differ: underline;"));
     }
 }

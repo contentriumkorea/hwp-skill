@@ -1,6 +1,6 @@
 ﻿Set-StrictMode -Version Latest
 
-$script:SupportedExtensions = @('.hwp', '.hwt', '.hwpx')
+$script:SupportedExtensions = @('.hwp', '.hwt', '.hwpx', '.hwtx')
 
 function Resolve-HwpLiteralPath {
     [CmdletBinding()]
@@ -17,7 +17,7 @@ function Resolve-HwpLiteralPath {
 
     $extension = [IO.Path]::GetExtension($resolved).ToLowerInvariant()
     if ($extension -notin $script:SupportedExtensions) {
-        throw 'HWP, HWT 또는 HWPX 파일만 지원합니다.'
+        throw 'HWP, HWT, HWPX 또는 HWTX 파일만 지원합니다.'
     }
 
     $resolved
@@ -59,7 +59,7 @@ function Get-HwpFileKind {
     }
 
     $matches = ($kind -eq 'HWP-BINARY' -and $extension -in '.hwp', '.hwt') -or
-        ($kind -eq 'HWPX-ZIP' -and $extension -eq '.hwpx')
+        ($kind -eq 'HWPX-ZIP' -and $extension -in '.hwpx', '.hwtx')
 
     [pscustomobject]@{
         Path = $resolved

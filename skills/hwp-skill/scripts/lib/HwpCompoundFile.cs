@@ -33,6 +33,7 @@ namespace Contentrium.HwpSkill
         private bool[] allocated;
         private int[] rootChain;
         private List<Entry> entries;
+        public bool HasLegacyHwpPadding { get; private set; }
 
         private sealed class Entry
         {
@@ -177,8 +178,26 @@ namespace Contentrium.HwpSkill
                     else if (value != Free) throw Invalid("Allocated FAT slot beyond end of file.");
                 }
             }
+            // Some v3 HWP writers leave an unused FF-filled sector zero and
+            // end a contiguous FAT suffix with the next physical sector number.
+            // Neither can be a stream: FAT sectors have already been claimed.
+            // Recognize only this pair, never follow the out-of-file marker.
+            bool legacyPadding = false;
             foreach (uint sid in fatSectors)
-                if (fat[(int)sid] != FatSector) throw Invalid("FAT sector marker mismatch.");
+            {
+                if (fat[(int)sid] == FatSector) continue;
+                if (version != 3 || difatCount != 0 || fatCount < 2 ||
+                    fatCount != (sectorCount + words - 1) / words ||
+                    sid != sectorCount - 1 || fat[(int)sid] != sectorCount ||
+                    U32(header, 48) != 1 || fat[0] != End)
+                    throw Invalid("FAT sector marker mismatch.");
+                for (int n = 0; n < fatSectors.Count; n++)
+                    if (fatSectors[n] != sectorCount - fatSectors.Count + n)
+                        throw Invalid("FAT sector marker mismatch.");
+                foreach (byte b in ReadSector(0))
+                    if (b != 0xff) throw Invalid("Invalid HWP padding sector.");
+                legacyPadding = true;
+            }
             foreach (uint sid in difatSectors)
                 if (fat[(int)sid] != DifatSector) throw Invalid("DIFAT sector marker mismatch.");
 
@@ -246,6 +265,16 @@ namespace Contentrium.HwpSkill
             foreach (Entry entry in entries)
                 if (entry != null && entry.Type == 2)
                     ValidateStreamChain(entry, entry.Size < 4096, miniAllocated);
+            if (legacyPadding)
+            {
+                if (allocated[0]) throw Invalid("HWP padding sector is in use.");
+                Claim(0);
+                byte[] hwp = ReadStream("", "FileHeader", 256);
+                if (hwp == null || hwp.Length != 256 || hwp[35] != 5 ||
+                    Encoding.ASCII.GetString(hwp, 0, 17) != "HWP Document File")
+                    throw Invalid("Unrecognized HWP padding layout.");
+                HasLegacyHwpPadding = true;
+            }
             for (int i = 0; i < sectorCount; i++)
                 if (!allocated[i] && fat[i] != Free) throw Invalid("Unowned allocated sector.");
             for (int i = 0; i < miniCount; i++)

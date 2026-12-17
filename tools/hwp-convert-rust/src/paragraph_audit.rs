@@ -6,6 +6,19 @@ use quick_xml::{
 use std::collections::HashMap;
 
 pub(crate) fn records(bytes: &[u8]) -> Result<Vec<(u32, &[u8])>, String> {
+    collect_records(bytes, |word, data| (word & 0x3ff, data))
+}
+
+pub(crate) fn leveled(bytes: &[u8]) -> Result<Vec<(u32, u32, &[u8])>, String> {
+    collect_records(bytes, |word, data| {
+        (word & 0x3ff, (word >> 10) & 0x3ff, data)
+    })
+}
+
+fn collect_records<'a, T>(
+    bytes: &'a [u8],
+    item: impl Fn(u32, &'a [u8]) -> T,
+) -> Result<Vec<T>, String> {
     let mut result = Vec::new();
     let mut at = 0usize;
     while at < bytes.len() {
@@ -32,7 +45,7 @@ pub(crate) fn records(bytes: &[u8]) -> Result<Vec<(u32, &[u8])>, String> {
         if result.len() >= 1_000_000 {
             return Err("Too many HWP style records".into());
         }
-        result.push((word & 0x3ff, &bytes[at..end]));
+        result.push(item(word, &bytes[at..end]));
         at = end;
     }
     Ok(result)

@@ -394,6 +394,40 @@ Describe 'Portable bundled HWP and HWT readback' {
 }
 
 Describe 'Portable HWP binary asset hashes' {
+    It 'reads only the v3 HWP trailing FAT and empty padding pair, with stream and hash checks' {
+        $path=Join-Path $TestDrive 'legacy.hwp'
+        New-CfbAssetHwp $path
+        $base=[IO.File]::ReadAllBytes($path)
+        # Move the fixture FAT from sector zero to a two-sector suffix.
+        $bytes=[byte[]]::new(134*512)
+        [Array]::Copy($base,$bytes,$base.Length)
+        [Array]::Copy($base,512,$bytes,132*512,512)
+        for($i=0;$i -lt 512;$i++){$bytes[512+$i]=255;$bytes[133*512+$i]=255}
+        Set-CfbU32 $bytes 44 2
+        Set-CfbU32 $bytes 76 131
+        Set-CfbU32 $bytes 80 132
+        Set-CfbU32 $bytes (132*512) 4294967294
+        Set-CfbU32 $bytes (132*512+131*4) 4294967293
+        Set-CfbU32 $bytes (132*512+132*4) 133
+        [IO.File]::WriteAllBytes($path,$bytes)
+        $hash=(Get-FileHash $path).Hash
+        $r=Get-HwpPortableInspection -LiteralPath $path
+        $r.Status | Should Be 'PASS_WITH_WARNINGS'
+        $r.Data.Text | Should Be 'OK'
+        $r.Data.LegacyHwpPadding | Should Be $true
+        $r.Warnings -join ' ' | Should Match 'FAT'
+        (Get-FileHash $path).Hash | Should Be $hash
+        foreach($change in @(
+            @{pos=512;value=0}, @{pos=132*512;value=4294967295},
+            @{pos=132*512+132*4;value=134}, @{pos=132*512+99*4;value=4294967294},
+            @{pos=132*512+131*4;value=132}, @{pos=5*512;value=0}
+        )){
+            $bad=$bytes.Clone()
+            Set-CfbU32 $bad $change.pos $change.value
+            [IO.File]::WriteAllBytes($path,$bad)
+            { $reader=[Contentrium.HwpSkill.CompoundFileReader]::Open($path);$reader.Dispose() } | Should Throw
+        }
+    }
     foreach ($case in @(
         @{Mode=0;Compressed=$false}, @{Mode=0;Compressed=$true},
         @{Mode=1;Compressed=$false}, @{Mode=2;Compressed=$true}

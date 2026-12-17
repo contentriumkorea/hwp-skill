@@ -1,4 +1,4 @@
-# Independent XML fixtures: addresses must survive duplicate IDs and nested paragraphs.
+﻿# Independent XML fixtures: addresses must survive duplicate IDs and nested paragraphs.
 Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpInspect.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot '../skills/hwp-skill/scripts/lib/HwpHwpxScopedEdit.psm1') -Force
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -77,6 +77,127 @@ Describe 'Canonical HWPX inspect to edit addressing' {
         $null=New-Item -ItemType Directory -Path $dir
         $source=Join-Path $dir 'source.hwpx'; $output=Join-Path $dir 'edited.hwpx'
         New-AddressFixture $source
+    }
+    It 'changes a sole text node in a run shared with page, column or header controls' {
+        $xml=Read-AddressXml $source
+        $prefix='<hp:ctrl><hp:header id="7"><hp:subList>'+(New-AddressParagraph 'HEADER')+'</hp:subList></hp:header></hp:ctrl>'
+        $text=$xml.OuterXml.Replace('</hp:ctrl></hp:run>','</hp:ctrl>'+$prefix+'<hp:t>HEADING</hp:t></hp:run>')
+        Write-AddressPart $source 'Contents/section0.xml' $text
+        $run=@((Get-AddressInspection $source).Paragraphs|Where-Object text -CEQ 'HEADING')[0].charShapeRuns[0]
+        $result=Invoke-AddressEdit $source $output @(@{type='replace-run-text';address=$run.address;expectedText='HEADING';text='제목'})
+        ($result.Errors -join ' ') | Should Be ''
+        $old=Read-AddressXml $source
+        $new=Read-AddressXml $output
+        foreach($tag in @('secPr','header','colPr')){
+            $new.SelectSingleNode("//*[local-name()='$tag']").OuterXml | Should Be $old.SelectSingleNode("//*[local-name()='$tag']").OuterXml
+        }
+        $new.DocumentElement.InnerText | Should Match '제목'
+    }
+    It 'addresses separate literal fragments without disturbing picture, tab, bookmark or text boundaries' {
+        $markup='<hp:t>A<hp:tab width="240"/>B</hp:t><hp:ctrl><hp:bookmark name="named"/></hp:ctrl><hp:pic id="5"/><hp:t>C</hp:t>'
+        Write-AddressPart $source 'Contents/section0.xml' (Read-AddressXml $source).OuterXml.Replace('<hp:t>TARGET</hp:t>',$markup)
+        $run=@((Get-AddressInspection $source).Paragraphs|Where-Object text -CEQ ('A'+[char]9+'BC'))[0].charShapeRuns[0]
+        ($run.textParts.text -join ',') | Should Be 'A,B,C'
+        $op=@{type='replace-text-part';address=$run.address;partIndex=2;expectedText='C';text='D & E'}
+        $result=Invoke-AddressEdit $source $output @($op)
+        ($result.Errors -join ' ') | Should Be ''
+        $old=(Read-AddressXml $source).SelectSingleNode('//*[local-name()="bookmark"]/../..')
+        $new=(Read-AddressXml $output).SelectSingleNode('//*[local-name()="bookmark"]/../..')
+        $new.OuterXml | Should Be $old.OuterXml.Replace('>C<','>D &amp; E<')
+        $op.partIndex=1
+        Assert-AddressBlocked $source ($output+'.bad.hwpx') @($op) 'expectedText'
+    }
+    It 'fills an editable named click-here and preserves its prompt, identifiers, label and suffix' {
+        $marker='<hp:ctrl><hp:fieldBegin id="11" type="CLICK_HERE" name="이름" editable="1" dirty="0" fieldid="9"><hp:parameters><hp:stringParam name="Direction">입력</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl><hp:t>입력</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="11" fieldid="9"/></hp:ctrl>'
+        $base=(Read-AddressXml $source).OuterXml.Replace('<hp:t>TARGET</hp:t>','<hp:t>성명 </hp:t>'+$marker+'<hp:t> 님</hp:t>')
+        Write-AddressPart $source 'Contents/section0.xml' $base
+        $field=@((Get-AddressInspection $source).Controls | Where-Object ctrlId -ceq 'fieldBegin')[0]
+        $op=@{type='fill-click-here';address=$field.address;name='이름';expectedText='입력';text='홍길동'}
+        $result=Invoke-AddressEdit $source $output @($op)
+        ($result.Errors -join ' ') | Should Be ''
+        $read=Get-AddressInspection $output
+        $read.Fields.'이름' | Should Be '홍길동'
+        @($read.Paragraphs|Where-Object text -ceq '성명 홍길동 님').Count | Should Be 1
+        $new=(Read-AddressXml $output).SelectSingleNode('//*[local-name()="fieldBegin"]')
+        $old=(Read-AddressXml $source).SelectSingleNode('//*[local-name()="fieldBegin"]')
+        $new.OuterXml | Should Be $old.OuterXml.Replace('dirty="0"','dirty="1"')
+        $bad=$output+'.bad.hwpx'
+        foreach($change in @(@('editable="1"','editable="0"'),@('beginIDRef="11"','beginIDRef="12"'),@('CLICK_HERE','FORMULA'),@('name="이름"','name="다름"'),@('<hp:t>입력</hp:t>','<hp:t>입력</hp:t><hp:t/>'))){
+            Write-AddressPart $source 'Contents/section0.xml' $base.Replace($change[0],$change[1])
+            $op.address=@((Get-AddressInspection $source).Controls | Where-Object ctrlId -ceq 'fieldBegin')[0].address
+            Assert-AddressBlocked $source $bad @($op)
+        }
+    }
+    It 'rejects duplicate field IDs, bound click commands and inconsistent field metadata' {
+        $marker='<hp:ctrl><hp:fieldBegin id="11" type="CLICK_HERE" name="" editable="1" dirty="0" fieldid="9"><hp:parameters cnt="2"><hp:stringParam name="Direction">name</hp:stringParam><hp:stringParam name="Command">CMD</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl><hp:t>name</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="11" fieldid="9"/></hp:ctrl>'
+        $body='Direction:wstring:4:name HelpState:wstring:0:  '
+        $command='Clickhere:set:{0}:{1}' -f ($body.Length-1),$body
+        $field=$marker.Replace('CMD',$command)
+        $base=(Read-AddressXml $source).OuterXml
+        $bound=$body+' XML:set:0:'
+        $badCommand='Clickhere:set:{0}:{1}' -f ($bound.Length-1),$bound
+        foreach($bad in @(($field+$field),$marker.Replace('CMD',$badCommand),$field.Replace('cnt="2"','cnt="1"'),
+                        $field.Replace('Direction">name','Direction">other'),$field.Replace('name="Command"','name="Binding"'))){
+            Write-AddressPart $source 'Contents/section0.xml' $base.Replace('<hp:t>TARGET</hp:t>',$bad)
+            $target=@((Get-AddressInspection $source).Controls|Where-Object ctrlId -ceq 'fieldBegin')[0]
+            $op=@{type='fill-click-here';address=$target.address;name='';expectedText='name';text='A'}
+            Assert-AddressBlocked $source $output @($op)
+        }
+        Write-AddressPart $source 'Contents/section0.xml' $base.Replace('<hp:t>TARGET</hp:t>',$field)
+        $op.address=@((Get-AddressInspection $source).Controls|Where-Object ctrlId -ceq 'fieldBegin')[0].address
+        (Invoke-AddressEdit $source $output @($op)).Status | Should Match '^PASS'
+    }
+    It 'fills two unnamed fields in one HWTX run without changing the template' {
+        $template=Join-Path $dir 'original.hwtx'
+        $one='<hp:ctrl><hp:fieldBegin id="11" type="CLICK_HERE" name="" editable="1" dirty="0" fieldid="70"/></hp:ctrl><hp:t>금액</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="11" fieldid="70"/></hp:ctrl>'
+        $two=$one.Replace('11','12').Replace('70','71').Replace('금액','단위')
+        $body='<hp:t>합계 </hp:t>'+$one+'<hp:t> / </hp:t>'+$two
+        Copy-Item -LiteralPath $source -Destination $template
+        Write-AddressPart $template 'Contents/section0.xml' (Read-AddressXml $template).OuterXml.Replace('<hp:t>TARGET</hp:t>',$body)
+        $before=(Get-FileHash $template).Hash
+        $fields=@((Get-AddressInspection $template).Controls|Where-Object ctrlId -ceq 'fieldBegin')
+        ($fields.displayText -join ':') | Should Be '금액:단위'
+        $first=@{type='fill-click-here';address=$fields[0].address;name='';expectedText='금액';text='12,000'}
+        $second=@{type='fill-click-here';address=$fields[1].address;name='';expectedText='단위';text='원'}
+        Assert-AddressBlocked $template ($output+'.bad.hwpx') @($first,$first)
+        $result=Invoke-AddressEdit $template $output @($second,$first)
+        ($result.Errors -join ' ') | Should Be ''
+        $read=Get-AddressInspection $output
+        (@($read.Controls|Where-Object ctrlId -ceq 'fieldBegin').displayText -join ':') | Should Be '12,000:원'
+        @($read.Paragraphs|Where-Object text -ceq '합계 12,000 / 원').Count | Should Be 1
+        (Get-FileHash $template).Hash | Should Be $before
+    }
+    It 'fills a split click-here without changing its run styles or adjacent text' {
+        $start='<hp:ctrl><hp:fieldBegin id="11" type="CLICK_HERE" name="담당자" editable="1" dirty="0" fieldid="9"><hp:parameters><hp:stringParam name="Direction">고정</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl>'
+        $end='<hp:ctrl><hp:fieldEnd beginIDRef="11" fieldid="9"/></hp:ctrl>'
+        $next='</hp:run><hp:run charPrIDRef="0">'
+        $body='<hp:t>성명 </hp:t>'+$next+$start+$next+'<hp:t>입력</hp:t>'+$next+$end+$next+'<hp:t> 님</hp:t>'
+        $base=(Read-AddressXml $source).OuterXml.Replace('<hp:t>TARGET</hp:t>',$body)
+        Write-AddressPart $source 'Contents/section0.xml' $base
+        $before=Get-AddressInspection $source
+        $field=@($before.Controls|Where-Object ctrlId -ceq 'fieldBegin')[0]
+        $p=@($before.Paragraphs|Where-Object text -ceq '성명 입력 님')[0]
+        $bad=$output+'.bad.hwpx'
+        foreach($type in @('replace-run-text','replace-text-part')){
+            $op=@{type=$type;address=$p.charShapeRuns[2].address;expectedText='입력';text='무시'}
+            if($type -eq 'replace-text-part'){$op.partIndex=0}
+            Assert-AddressBlocked $source $bad @($op)
+        }
+        $op=@{type='fill-click-here';address=$field.address;name='담당자';expectedText='입력';text='홍길동 & 이순신'}
+        $result=Invoke-AddressEdit $source $output @($op)
+        ($result.Errors -join ' ') | Should Be ''
+        $read=Get-AddressInspection $output
+        $read.Fields.'담당자' | Should Be '홍길동 & 이순신'
+        $updated=@($read.Paragraphs|Where-Object text -ceq '성명 홍길동 & 이순신 님')[0]
+        ($updated.charShapeRuns.charShapeId -join ',') | Should Be ($p.charShapeRuns.charShapeId -join ',')
+        $node=(Read-AddressXml $output).SelectSingleNode('//*[local-name()="fieldBegin"]')
+        $node.GetAttribute('dirty') | Should Be '1'
+        $node.InnerText | Should Be '고정'
+        foreach($change in @(@('editable="1"','editable="0"'),@('CLICK_HERE','DATE'),@('fieldid="9"/>','fieldid="8"/>'),@('<hp:t>입력</hp:t>','<hp:t>입력</hp:t><hp:t/>'))){
+            Write-AddressPart $source 'Contents/section0.xml' $base.Replace($change[0],$change[1])
+            $op.address=@((Get-AddressInspection $source).Controls | Where-Object ctrlId -ceq 'fieldBegin')[0].address
+            Assert-AddressBlocked $source $bad @($op)
+        }
     }
     It 'edits inspected TARGET after a table without formatting OTHER at the legacy index 3' {
         $data=Get-AddressInspection $source

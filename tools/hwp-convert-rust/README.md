@@ -1,5 +1,11 @@
 # HWP → HWPX Rust 워커
 
+0.5.0은 원본의 누름틀·자동 필드, 일부 인라인 표식, 가로선과 단순 글상자,
+이미지 채우기, 셀 영역과 문단·글자 효과를 추가로 검사한다.
+[스킬 통합 검증과 지원 조건](../../skills/hwp-skill/references/hwp-input-conversion.md)을 따른다.
+워크플로는 변환기가 반환한 후보와 원본을 따로 판독한다. 너비 조정과 쪽 나누기 변경은
+변환기에서 수행하지 않고 원본 대조 후 스킬에서 요청된 작업본에 한해 적용한다.
+
 HwpForge 0.16.11의 Rust 변환 코어를 사용한다. 이 워커는 한컴이나 Python을 실행하지
 않는다. HWPX 변환 결과에 누락·대체 경고가 있으면 작업본을 승격하지 않고 경고 코드를
 반환한다. 실제 편집본으로 사용하기 전 HWP Skill의 별도 원본 대조·표 경계 검사가 필요하다.
@@ -45,8 +51,7 @@ HWP 구역 정의에 직접 연결된 `CTRL_DATA`는 공개 HWP/HWPX 쌍에서 �
 확인되지 않았으므로 한컴 화면이나 재저장 동작까지 검증된 것으로 간주하지 않는다.
 
 Windows x64, macOS x64/Apple Silicon을 각각 해당 OS에서 Rust 1.92 이상으로 빌드하도록
-작성했다. 0.4.0 워커는 GitHub Actions의 macOS Intel과 Apple Silicon 러너에서 각각
-빌드하고 스킬 연동 변환을 검증했다. 아래 명령은 빌드 결과를 지정한 새 폴더에만 만든다.
+작성했다. GitHub Actions에서 Windows와 macOS Intel·Apple Silicon용 워커를 개별 빌드하고 스킬 연동을 검사한다. 아래 명령은 빌드 결과를 지정한 새 폴더에만 만든다.
 
 ```powershell
 New-Item -ItemType Directory -Force ./dist | Out-Null

@@ -316,6 +316,149 @@ Describe 'Independent HWP input style verification' {
         }finally{$zip.Dispose()}
         {& (Get-Module HwpInputConvert) {param($p) Assert-HwpConvertedTableBounds $p} $copy} | Should Throw 'writing area'
     }
+    It 'fits an independently checked inline grid by outside space only, and rejects unsafe repairs' {
+        foreach($case in 'valid','mixed','too-wide','too-much','disagree','bad-zone','wrong-hash','locked','offset'){
+            $copy=Join-Path $TestDrive ("fit-"+$case+".hwpx")
+            Copy-Item -LiteralPath $script:styleCandidate -Destination $copy
+            $zip=[IO.Compression.ZipFile]::Open($copy,[IO.Compression.ZipArchiveMode]::Update)
+            try{
+                $entry=$zip.GetEntry('Contents/section0.xml')
+                $reader=[IO.StreamReader]::new($entry.Open())
+                try{[xml]$xml=$reader.ReadToEnd()}finally{$reader.Dispose()}
+                $table=$xml.SelectSingleNode('//*[local-name()="tbl"]')
+                $pos=$table.SelectSingleNode('*[local-name()="pos"]')
+                $pos.SetAttribute('treatAsChar','1')
+                $space=$table.SelectSingleNode('*[local-name()="outMargin"]')
+                $space.SetAttribute('left','360');$space.SetAttribute('right','360')
+                $zone=$xml.CreateElement('hp','cellzoneList',$table.NamespaceURI)
+                $range=$xml.CreateElement('hp','cellzone',$table.NamespaceURI)
+                $range.SetAttribute('startRowAddr','0');$range.SetAttribute('endRowAddr','1')
+                $range.SetAttribute('startColAddr','0');$range.SetAttribute('endColAddr','1')
+                $range.SetAttribute('borderFillIDRef','3')
+                $null=$zone.AppendChild($range)
+                $null=$table.InsertBefore($zone,$table.SelectSingleNode('*[local-name()="tr"]'))
+                switch($case){
+                    'mixed' {$t=$xml.CreateElement('hp','t',$table.NamespaceURI);$t.InnerText='A';$null=$table.ParentNode.AppendChild($t)}
+                    'too-wide' {$xml.SelectSingleNode('//*[local-name()="pagePr"]').SetAttribute('width','58961');$space.SetAttribute('left','10');$space.SetAttribute('right','10')}
+                    'too-much' {$space.SetAttribute('left','900')}
+                    'disagree' {$table.SelectSingleNode('*[local-name()="sz"]').SetAttribute('width','50459')}
+                    'bad-zone' {$range.SetAttribute('endRowAddr','2')}
+                    'locked' {$table.SetAttribute('lock','1')}
+                    'offset' {$pos.SetAttribute('horzOffset','10')}
+                }
+                $entry.Delete();$entry=$zip.CreateEntry('Contents/section0.xml')
+                $writer=[IO.StreamWriter]::new($entry.Open(),[Text.UTF8Encoding]::new($false))
+                try{$writer.Write($xml.OuterXml)}finally{$writer.Dispose()}
+            }finally{$zip.Dispose()}
+            $before=(Get-FileHash $copy).Hash.ToLowerInvariant()
+            $expected=if($case -eq 'wrong-hash'){'a'*64}else{$before}
+            $invoke={
+                & (Get-Module HwpInputConvert) {
+                    param($path,$hash)
+                    $fit=$null
+                    $null=Assert-HwpConvertedTableBounds $path -FitCandidateSha256 $hash -FitResult ([ref]$fit)
+                    $fit
+                } $copy $expected
+            }
+            if($case -ne 'valid'){
+                $invoke | Should Throw
+                (Get-FileHash $copy).Hash.ToLowerInvariant() | Should Be $before
+                continue
+            }
+            $fit=& $invoke
+            $fit.Count | Should Be 1
+            $fit.Sha256 | Should Be (Get-FileHash $copy).Hash.ToLowerInvariant()
+            (& (Get-Module HwpInputConvert) {param($path) Assert-HwpConvertedTableBounds $path} $copy) | Should Be 0
+            $space.SetAttribute('left','283');$space.SetAttribute('right','283')
+            $zip=[IO.Compression.ZipFile]::OpenRead($copy)
+            try{
+                $reader=[IO.StreamReader]::new($zip.GetEntry('Contents/section0.xml').Open())
+                try{[xml]$outXml=$reader.ReadToEnd()}finally{$reader.Dispose()}
+                $outXml.DocumentElement.OuterXml | Should BeExactly $xml.DocumentElement.OuterXml
+            }finally{$zip.Dispose()}
+        }
+    }
+
+    It 'requires separate opt-ins for geometry changes, including when both are needed' {
+        foreach($case in 'split','width','both','missing-width','missing-split','missing-both','protected','extra','oversize','too-narrow','repeat','bad-direction'){
+            $copy=Join-Path $TestDrive ("geometry-"+$case+".hwpx")
+            Copy-Item -LiteralPath $script:styleCandidate -Destination $copy
+            $wide=$case -in @('width','both','missing-width','missing-both','too-narrow','bad-direction')
+            $tall=$case -notin @('width','missing-width','too-narrow','bad-direction')
+            $zip=[IO.Compression.ZipFile]::Open($copy,[IO.Compression.ZipArchiveMode]::Update)
+            try{
+                $entry=$zip.GetEntry('Contents/section0.xml')
+                $reader=[IO.StreamReader]::new($entry.Open())
+                try{[xml]$xml=$reader.ReadToEnd()}finally{$reader.Dispose()}
+                $table=$xml.SelectSingleNode('//*[local-name()="tbl"]')
+                $cell=$table.SelectSingleNode('.//*[local-name()="tc"]')
+                $table.SetAttribute('pageBreak','NONE')
+                $pos=$table.SelectSingleNode('*[local-name()="pos"]')
+                $pos.SetAttribute('treatAsChar','1')
+                $pos.SetAttribute('flowWithText','0')
+                $pos.SetAttribute('affectLSpacing','1')
+                if($wide){$xml.SelectSingleNode('//*[local-name()="pagePr"]').SetAttribute('width','57527')}
+                if($tall){
+                    $table.SelectSingleNode('*[local-name()="sz"]').SetAttribute('height','80000')
+                    foreach($size in $table.SelectNodes('.//*[local-name()="cellSz"]')){$size.SetAttribute('height','40000')}
+                }
+                switch($case){
+                    'extra' {
+                        $shape=$xml.CreateElement('hp','rect',$table.NamespaceURI)
+                        $null=$cell.SelectSingleNode('.//*[local-name()="run"]').AppendChild($shape)
+                    }
+                    'protected' {$cell.SetAttribute('protect','1')}
+                    'repeat' {$cell.SetAttribute('header','1')}
+                    'oversize' {$cell.SelectSingleNode('.//*[local-name()="cellSz"]').SetAttribute('height','85000')}
+                    'bad-direction' {$cell.SelectSingleNode('*[local-name()="subList"]').SetAttribute('textDirection','VERTICAL')}
+                    'too-narrow' {$xml.SelectSingleNode('//*[local-name()="pagePr"]').SetAttribute('width','53000')}
+                }
+                $entry.Delete()
+                $writer=[IO.StreamWriter]::new($zip.CreateEntry('Contents/section0.xml').Open(),[Text.UTF8Encoding]::new($false))
+                try{$writer.Write($xml.OuterXml)}finally{$writer.Dispose()}
+            }finally{$zip.Dispose()}
+            $before=(Get-FileHash -LiteralPath $copy).Hash.ToLowerInvariant()
+            $invoke={
+                & (Get-Module HwpInputConvert) {
+                    param($path,$hash,$split,$width)
+                    $fit=$null
+                    $null=Assert-HwpConvertedTableBounds $path -FitCandidateSha256 $hash -FitResult ([ref]$fit) -SplitTallTables:$split -FitWideTables:$width
+                    $fit
+                } $copy $before ($case -notin @('missing-split','missing-both','width')) ($case -notin @('missing-width','missing-both','split'))
+            }
+            if($case -notin @('split','width','both')){
+                $invoke | Should Throw
+                (Get-FileHash -LiteralPath $copy).Hash.ToLowerInvariant() | Should Be $before
+                continue
+            }
+            $result=& $invoke
+            $result.Sha256 | Should Be (Get-FileHash -LiteralPath $copy).Hash.ToLowerInvariant()
+            $result.Splits.Count | Should Be ([int]$tall)
+            $result.Resized.Count | Should Be ([int]$wide)
+            if($tall){
+                $result.Splits[0] | Should Be 0
+                $table.SetAttribute('pageBreak','CELL')
+                $pos.SetAttribute('treatAsChar','0')
+                $pos.SetAttribute('flowWithText','1')
+                $pos.SetAttribute('affectLSpacing','0')
+            }
+            if($wide){
+                $result.Resized[0].Width | Should Be 48459
+                $table.SelectSingleNode('*[local-name()="sz"]').SetAttribute('width','48459')
+                foreach($tc in $table.SelectNodes('.//*[local-name()="tc"]')){
+                    $width=if($tc.SelectSingleNode('*[local-name()="cellAddr"]').GetAttribute('colAddr') -eq '0'){'24230'}else{'24229'}
+                    $tc.SelectSingleNode('*[local-name()="cellSz"]').SetAttribute('width',$width)
+                }
+            }
+            $zip=[IO.Compression.ZipFile]::OpenRead($copy)
+            try{
+                $reader=[IO.StreamReader]::new($zip.GetEntry('Contents/section0.xml').Open())
+                try{[xml]$reopened=$reader.ReadToEnd()}finally{$reader.Dispose()}
+                $reopened.DocumentElement.OuterXml | Should BeExactly $xml.DocumentElement.OuterXml
+            }finally{$zip.Dispose()}
+        }
+    }
+
     It 'warns only for at most eight units of imported outside whitespace, not the drawn table' {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         foreach($case in @(

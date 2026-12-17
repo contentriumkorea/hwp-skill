@@ -314,7 +314,7 @@ function New-ScopedCellContentReplacement {
 }
 
 function Get-ScopedCellMinimumHeight {
-    param([Xml.XmlElement]$Cell,[int]$Depth=0)
+    param([Xml.XmlElement]$Cell,[int]$Depth=0,[switch]$AllowAutoHeight)
     $ns=New-ScopedNamespaces $Cell.OwnerDocument
     $size=Get-ScopedOneChild $Cell 'hp:cellSz';$margin=Get-ScopedOneChild $Cell 'hp:cellMargin'
     if($Cell.HasAttribute('hasMargin') -and $Cell.GetAttribute('hasMargin') -cin @('0','false')){
@@ -333,7 +333,7 @@ function Get-ScopedCellMinimumHeight {
         # A lower bound: text is unmeasured; same-paragraph objects are not summed.
         $content+=$line
     }
-    return [long][Math]::Max((Get-ScopedXmlInteger $size 'height' 1),$content+(Get-ScopedXmlInteger $margin 'top')+(Get-ScopedXmlInteger $margin 'bottom'))
+    return [long][Math]::Max((Get-ScopedXmlInteger $size 'height' ([int](!$AllowAutoHeight))),$content+(Get-ScopedXmlInteger $margin 'top')+(Get-ScopedXmlInteger $margin 'bottom'))
 }
 
 function Get-ScopedTableMinimumHeight {
@@ -341,8 +341,10 @@ function Get-ScopedTableMinimumHeight {
     if($Depth -gt 8){throw 'Nested minimum-height analysis exceeds eight levels.'}
     $size=Get-ScopedOneChild $Table 'hp:sz'
     if($size.GetAttribute('heightRelTo') -cne 'ABSOLUTE'){throw 'Minimum table height requires absolute stored geometry.'}
-    $grid=Get-ScopedTableGrid $Table -AllowSpacingForBounds;$prefix=[long[]]::new($grid.RowCount+1)
     $spacing=Get-ScopedXmlInteger $Table 'cellSpacing'
+    $auto=$spacing -eq 0
+    $grid=Get-ScopedTableGrid $Table -AllowSpacingForBounds -MeasureMinimumHeight:$auto
+    $prefix=[long[]]::new($grid.RowCount+1)
     if($spacing -gt 0){
         # Native Hancom examples include a gap at each outer edge and between
         # unmerged tracks.  Refuse merged/ambiguous spacing instead of guessing.
@@ -351,19 +353,163 @@ function Get-ScopedTableMinimumHeight {
         [long]$expectedHeight=($grid.Heights|Measure-Object -Sum).Sum+[long]($grid.RowCount+1)*$spacing
         if((Get-ScopedXmlInteger $size 'width' 1) -ne $expectedWidth -or (Get-ScopedXmlInteger $size 'height' 1) -ne $expectedHeight){throw 'Table spacing and stored dimensions disagree.'}
     }
-    for($end=1;$end -le $grid.RowCount;$end++){
-        $prefix[$end]=$prefix[$end-1]
-        foreach($cell in $grid.Cells){
-            if($cell.Row+$cell.RowSpan -ne $end){continue}
-            $height=Get-ScopedCellMinimumHeight $cell.Node $Depth
-            $prefix[$end]=[Math]::Max($prefix[$end],$prefix[$cell.Row]+$height)
+    # Direct rows are already ordered. A spanning cell constrains the
+    # lower edge of its last row, not the sum of every sibling's height.
+    # Propagate the maximum of all paths in one pass over the cells.
+    $r=0
+    foreach($cell in $grid.Cells){
+        while($r -lt $cell.Row){
+            $prefix[$r+1]=[Math]::Max($prefix[$r+1],$prefix[$r])
+            $r++
         }
+        $end=$cell.Row+$cell.RowSpan
+        $height=Get-ScopedCellMinimumHeight $cell.Node $Depth -AllowAutoHeight:$auto
+        $prefix[$end]=[Math]::Max($prefix[$end],$prefix[$cell.Row]+$height)
+    }
+    while($r -lt $grid.RowCount){
+        $prefix[$r+1]=[Math]::Max($prefix[$r+1],$prefix[$r])
+        $r++
     }
     return [long][Math]::Max((Get-ScopedXmlInteger $size 'height' 1),$prefix[$grid.RowCount]+[long]($grid.RowCount+1)*$spacing)
 }
 
+function Test-ScopedStandaloneInlineTable {
+    param([Xml.XmlElement]$Table,[switch]$Imported)
+    $ns=New-ScopedNamespaces $Table.OwnerDocument
+    $p=$Table.SelectSingleNode('parent::hp:run/parent::hp:p[parent::hs:sec]',$ns)
+    if($null -eq $p -or $p.SelectNodes('hp:run/hp:tbl',$ns).Count -ne 1 -or
+       $p.SelectNodes('*[not(self::hp:run or self::hp:linesegarray)]',$ns).Count){return $false}
+    $pos=Get-ScopedOneChild $Table 'hp:pos'
+    $isInline=$pos.GetAttribute('treatAsChar') -cin @('1','true')
+    if(!$isInline -and (!$Imported -or $pos.GetAttribute('treatAsChar') -cnotin @('0','false') -or
+        $Table.GetAttribute('textWrap') -cne 'TOP_AND_BOTTOM' -or $pos.GetAttribute('flowWithText') -cnotin @('1','true') -or
+        $pos.GetAttribute('allowOverlap') -cnotin @('0','false') -or $pos.GetAttribute('vertRelTo') -cne 'PARA' -or
+        $pos.GetAttribute('vertAlign') -cne 'TOP')){return $false}
+    if(($pos.GetAttribute('horzRelTo') -cne 'COLUMN' -and
+       !($Imported -and $isInline -and $pos.GetAttribute('horzRelTo') -ceq 'PARA')) -or
+       $pos.GetAttribute('horzAlign') -cne 'LEFT' -or
+       $pos.GetAttribute('horzOffset') -cne '0' -or $pos.GetAttribute('vertOffset') -cne '0'){return $false}
+    foreach($node in $p.SelectNodes('hp:run/*',$ns)){
+        if($node.NamespaceURI -cne $script:ScopedHp){return $false}
+        switch -CaseSensitive ($node.LocalName) {
+            'tbl' {}
+            'line' {
+                if(!$Imported -or !$isInline -or $node.GetAttribute('textWrap') -cne 'IN_FRONT_OF_TEXT' -or
+                   (Get-ScopedOneChild $node 'hp:sz').GetAttribute('height') -cnotin @('0','1') -or
+                   (Get-ScopedOneChild $node 'hp:curSz').GetAttribute('height') -cne '0' -or
+                   (Get-ScopedOneChild $node 'hp:pos').GetAttribute('treatAsChar') -cnotin @('0','false')){return $false}
+            }
+            'secPr' {}
+            't' {if($node.HasChildNodes){return $false}}
+            'ctrl' {if($node.SelectNodes('*',$ns).Count -ne 1 -or $node.SelectNodes('hp:colPr[@colCount="1"]',$ns).Count -ne 1){return $false}}
+            'pic' {if($node.GetAttribute('textWrap') -cne 'BEHIND_TEXT' -or
+                       (Get-ScopedOneChild $node 'hp:pos').GetAttribute('treatAsChar') -cnotin @('0','false')){return $false}}
+            default {return $false}
+        }
+    }
+    return $true
+}
+
+function Test-ScopedImportMarginFit {
+    param([Xml.XmlElement]$Table,$Pos,$Size,$Columns,$ParentCell)
+    if($null -ne $ParentCell -or $Columns.Count -gt 1 -or
+       ($Columns.Count -gt 0 -and $Columns[0].GetAttribute('colCount') -cne '1') -or
+       $Size.GetAttribute('protect') -cnotin @('0','false') -or $Table.GetAttribute('cellSpacing') -cne '0' -or
+       ($Table.HasAttribute('lock') -and $Table.GetAttribute('lock') -cnotin @('0','false'))){return $false}
+    return (Test-ScopedStandaloneInlineTable $Table -Imported)
+}
+
+function Set-ScopedOuterMarginFit {
+    param([Xml.XmlElement]$Outside,[string]$First,[string]$Last,[long]$Space)
+    [long]$a=Get-ScopedXmlInteger $Outside $First
+    [long]$b=Get-ScopedXmlInteger $Outside $Last
+    if($Space -lt 0 -or $a+$b -le $Space -or $a+$b-$Space -gt 567){throw 'Only small imported outside margins may be fitted.'}
+    [long]$near=[Math]::Round([decimal]$Space*$a/($a+$b),0,[MidpointRounding]::AwayFromZero)
+    $Outside.SetAttribute($First,[string]$near)
+    $Outside.SetAttribute($Last,[string]($Space-$near))
+}
+
+# This path is opt-in for a new HWPX working copy, after all native
+# preservation checks. It cannot resize text or change the cell grid.
+function Assert-ScopedSplitCandidate {
+    param([Xml.XmlElement]$Table,$Pos,[long]$Height,[long]$Width,$Package)
+    $ns=New-ScopedNamespaces $Table.OwnerDocument
+    if ($Table.GetAttribute('textWrap') -cne 'TOP_AND_BOTTOM' -or
+        $Pos.GetAttribute('vertRelTo') -cne 'PARA' -or $Pos.GetAttribute('vertAlign') -cne 'TOP' -or
+        $Pos.GetAttribute('allowOverlap') -cnotin @('0','false') -or $Pos.GetAttribute('holdAnchorAndSO') -cnotin @('0','false') -or
+        $Table.SelectNodes('hp:caption | .//hp:tbl | .//hp:linesegarray | .//hp:run/*[not(self::hp:t or self::hp:ctrl or self::hp:compose)]',$ns).Count -or
+        $Table.SelectNodes('.//hp:ctrl/*[not(self::hp:fieldBegin or self::hp:fieldEnd)] | .//hp:fieldBegin[not(@type="USER_INFO" or @type="DOC_DATE" or @type="DATE" or @type="CLICK_HERE")]',$ns).Count -or
+        $Table.SelectNodes('.//hp:t/*[not(self::hp:fwSpace or self::hp:nbSpace or self::hp:lineBreak)]',$ns).Count -or
+        $Table.SelectNodes('hp:tr/hp:tc/hp:subList[not(@textDirection="HORIZONTAL") or not(hp:p)]',$ns).Count) {
+        throw 'A split working copy requires plain horizontal cells and a movable paragraph anchor.'
+    }
+    $grid=Get-ScopedTableGrid $Table -AllowSpacingForBounds -MeasureMinimumHeight
+    if ($grid.RowCount -lt 2) { throw 'A single-row form requires manual pagination review.' }
+    $outside=Get-ScopedOneChild $Table 'hp:outMargin'
+    $budget=$Height-(Get-ScopedXmlInteger $outside 'top')-(Get-ScopedXmlInteger $outside 'bottom')
+    $drawn=Get-ScopedXmlInteger (Get-ScopedOneChild $Table 'hp:sz') 'width' 1
+    $widths=[long[]]::new($grid.RowCount)
+    foreach($cell in $grid.Cells){
+        if($cell.Height -le 0 -or $cell.Height -gt $budget -or
+           $cell.Node.GetAttribute('protect') -cnotin @('0','false') -or
+           $cell.Node.GetAttribute('header') -cnotin @('0','false')){
+            throw 'Cannot split a protected, repeating, automatic or oversized cell safely.'
+        }
+        for($k=$cell.Row;$k -lt $cell.Row+$cell.RowSpan;$k++){$widths[$k]+=$cell.Width}
+    }
+    foreach($row in $widths){if($row -ne $drawn -or $row -gt $Width){throw 'Split table row width differs.'}}
+    $Table.SetAttribute('pageBreak','CELL')
+    $Pos.SetAttribute('treatAsChar','0')
+    $Pos.SetAttribute('flowWithText','1')
+    $Pos.SetAttribute('affectLSpacing','0')
+    # Re-enter without adjustment flags. The floating anchor must pass
+    # independently with the unchanged dimensions and the same margins.
+    Assert-ScopedTableBounds $Table $Package
+}
+
+# Only requested after a lossless import audit. Use rounded cumulative
+# boundaries so that adjacent columns and every merged span agree exactly.
+function Set-ScopedImportedWidth {
+    param([Xml.XmlElement]$Table,[long]$Available)
+    $ns=New-ScopedNamespaces $Table.OwnerDocument
+    $size=Get-ScopedOneChild $Table 'hp:sz'
+    $pos=Get-ScopedOneChild $Table 'hp:pos'
+    $original=Get-ScopedXmlInteger $size 'width' 1
+    if($Available -ge $original -or $Available*10 -lt $original*9 -or
+       $pos.GetAttribute('treatAsChar') -cnotin @('1','true') -or
+       $pos.GetAttribute('holdAnchorAndSO') -cnotin @('0','false') -or
+       $pos.GetAttribute('allowOverlap') -cnotin @('0','false') -or
+       $Table.GetAttribute('textWrap') -cne 'TOP_AND_BOTTOM' -or
+       $Table.SelectNodes('hp:tr/hp:tc/hp:subList[not(@textDirection="HORIZONTAL") or not(@lineWrap="BREAK") or not(hp:p)]',$ns).Count -or
+       $Table.SelectNodes('.//hp:run/*[not(self::hp:t or self::hp:ctrl)] | .//hp:ctrl/*[not(self::hp:fieldBegin or self::hp:fieldEnd)] | .//hp:fieldBegin[not(@type="CLICK_HERE")] | .//hp:t/* | .//hp:linesegarray | hp:caption',$ns).Count){
+        throw 'Fitting width requires a standalone horizontal text grid and at most 10 percent reduction.'
+    }
+    $grid=Get-ScopedTableGrid $Table -AllowSpacingForBounds -MeasureMinimumHeight
+    $edges=[long[]]::new($grid.ColumnCount+1)
+    [long]$sum=0
+    for($c=0;$c -lt $grid.ColumnCount;$c++){
+        if($grid.Widths[$c] -lt 1){throw 'Width fitting requires explicit column boundaries.'}
+        $sum+=$grid.Widths[$c]
+        $edge=[Math]::Round([decimal]$sum*$Available/$original,0,[MidpointRounding]::AwayFromZero)
+        if($edge -le $edges[$c] -or $edge -gt $Available){throw 'Invalid fitted column boundary.'}
+        $edges[$c+1]=[long]$edge
+    }
+    if($sum -ne $original -or $edges[-1] -ne $Available){throw 'Stored table extent and column boundaries differ.'}
+    foreach($cell in $grid.Cells){
+        if($cell.Node.GetAttribute('protect') -cnotin @('0','false')){throw 'Cannot adjust a protected cell.'}
+        $width=$edges[$cell.Column+$cell.ColumnSpan]-$edges[$cell.Column]
+        (Get-ScopedOneChild $cell.Node 'hp:cellSz').SetAttribute('width',[string]$width)
+        $null=Get-ScopedCellInnerWidth $cell.Node
+    }
+    $size.SetAttribute('width',[string]$Available)
+    $null=Get-ScopedTableGrid $Table -AllowSpacingForBounds -MeasureMinimumHeight
+    return [pscustomobject]@{OriginalWidth=$original;Width=$Available;ColumnEdges=$edges}
+}
+
 function Assert-ScopedTableBounds {
-    param([Xml.XmlElement]$Table,$Package,[switch]$AllowTinyOuterMarginOverflow,[ref]$OverflowObserved)
+    param([Xml.XmlElement]$Table,$Package,[switch]$AllowTinyOuterMarginOverflow,[ref]$OverflowObserved,
+        [switch]$FitImportedInlineMargins,[ref]$MarginsAdjusted,[switch]$SplitTallTables,[ref]$SplitApplied,
+        [switch]$FitWideTables,[ref]$WidthChange)
     $xml=$Table.OwnerDocument;$ns=New-ScopedNamespaces $xml
     $pageNodes=$xml.SelectNodes('/hs:sec/hp:p/hp:run/hp:secPr/hp:pagePr',$ns)
     if($pageNodes.Count -ne 1){throw 'Table bounds require one direct section page definition.'}
@@ -379,10 +525,22 @@ function Assert-ScopedTableBounds {
     elseif($gutterType -cin @('LEFT_ONLY','LEFT_RIGHT')){$width-=Get-ScopedXmlInteger $m 'gutter'}
     else{throw 'Unknown table page gutter type.'}
     if($width -le 0 -or $height -le 0){throw 'Table has no positive page writing area.'}
+    $columns=@()
+    # A single-column reset in the first paragraph of a cell is local to
+    # that cell. It must not override a following body table's active column.
+    $localColumns=$xml.SelectNodes('//hp:colPr[ancestor::hp:tc]',$ns)
+    $localOwners=[Collections.Generic.HashSet[Xml.XmlNode]]::new()
+    foreach($local in $localColumns){
+        $owner=$local.SelectSingleNode('parent::hp:ctrl/parent::hp:run/parent::hp:p[not(preceding-sibling::hp:p)]/parent::hp:subList/parent::hp:tc',$ns)
+        if($null -eq $owner -or !$localOwners.Add($owner) -or $local.GetAttribute('type') -cne 'NEWSPAPER' -or
+           $local.GetAttribute('layout') -cne 'LEFT' -or $local.GetAttribute('colCount') -cne '1' -or
+           $local.GetAttribute('sameSz') -cnotin @('1','true') -or $local.GetAttribute('sameGap') -cne '0' -or
+           $local.SelectNodes('*').Count){throw 'Unsupported nested column transition.'}
+    }
     $parentCell=$Table.SelectSingleNode('ancestor::hp:tc[1]',$ns)
     if($null -ne $parentCell){$width=Get-ScopedCellInnerWidth $parentCell}
     else {
-        $columns=$xml.SelectNodes('//hp:colPr',$ns)
+        $columns=$xml.SelectNodes('//hp:colPr[not(ancestor::hp:tc)]',$ns)
         if($columns.Count -gt 1){
             # Only transitions directly attached to section paragraphs have a
             # verified document-order relationship to a body table. Nested or
@@ -391,7 +549,7 @@ function Assert-ScopedTableBounds {
             if($direct.Count -ne $columns.Count){throw 'Table bounds cannot resolve nested column transitions.'}
             $owners=[Collections.Generic.HashSet[Xml.XmlNode]]::new()
             foreach($column in $direct){$owner=$column.SelectSingleNode('ancestor::hp:p[1]',$ns);if($null -eq $owner -or -not $owners.Add($owner)){throw 'Table bounds cannot resolve multiple transitions in one paragraph.'}}
-            $active=$Table.SelectSingleNode('preceding::hp:colPr[1]',$ns)
+            $active=$Table.SelectSingleNode('preceding::hp:colPr[not(ancestor::hp:tc)][1]',$ns)
             if($null -eq $active){throw 'Table has no preceding column definition.'}
             $columns=@($active)
         }
@@ -443,7 +601,9 @@ function Assert-ScopedTableBounds {
             $intent=Get-ScopedOneChild $branch 'hc:intent'
             if($intent.GetAttribute('unit') -cne 'HWPUNIT' -or $intent.GetAttribute('value') -cnotmatch '^-?(0|[1-9][0-9]{0,9})$'){throw 'Table paragraph indentation cannot be resolved.'}
             [long]$indent=$intent.GetAttribute('value')
-            if($left+$indent -lt 0){throw 'Table paragraph hanging indent extends outside the writing area.'}
+            # A negative indent moves subsequent lines. There is no such line
+            # when the sole inline content is a single indivisible table.
+            if($left+$indent -lt 0 -and -not (Test-ScopedStandaloneInlineTable $Table)){throw 'Table paragraph hanging indent extends outside the writing area.'}
             $sum+=[Math]::Max([long]0,$indent)
             $scale=if($branch.ParentNode.NamespaceURI -ceq $script:ScopedHp -and $branch.ParentNode.LocalName -ceq 'case'){1}else{2}
             $inset=[Math]::Max($inset,[long][Math]::Ceiling($sum/$scale))
@@ -461,6 +621,31 @@ function Assert-ScopedTableBounds {
     }
     if($pos.GetAttribute('horzAlign') -ceq 'CENTER'){$offset*=2}
     if($width -le 0){throw 'Table width including outside margins and offset exceeds its writing area.'}
+    if($FitImportedInlineMargins -and $FitWideTables -and $null -ne $WidthChange -and
+       (Get-ScopedXmlInteger $size 'width' 1) -gt $width -and (Test-ScopedImportMarginFit $Table $pos $size $columns $parentCell)){
+        $marginWidth=(Get-ScopedXmlInteger $outside 'left')+(Get-ScopedXmlInteger $outside 'right')
+        $WidthChange.Value=Set-ScopedImportedWidth $Table ($width-$marginWidth)
+        $occupied=(Get-ScopedXmlInteger $size 'width' 1)+$marginWidth
+    }
+    if($FitImportedInlineMargins -and $occupied -gt $width -and $occupied-$width -le 567 -and
+       $null -ne $MarginsAdjusted -and ($inline -cin @('1','true') -or $occupied-$width -gt 8) -and
+       (Test-ScopedImportMarginFit $Table $pos $size $columns $parentCell)){
+        # Imported working copies only. The drawn width must already fit.
+        # Verify every row, including merged cells, before fitting the two
+        # outside spaces proportionally. Never change a track or a cell.
+        [long]$drawn=Get-ScopedXmlInteger $size 'width' 1
+        if($drawn -gt $width){throw 'Imported table itself exceeds its writing area.'}
+        $widthOnly=$inline -cin @('0','false') -and $Table.GetAttribute('pageBreak') -ceq 'CELL'
+        $grid=Get-ScopedTableGrid $Table -AllowSpacingForBounds -MeasureWidthsOnly:$widthOnly -MeasureMinimumHeight:(!$widthOnly)
+        $widths=[long[]]::new($grid.RowCount)
+        foreach($item in $grid.Cells){
+            for($ri=$item.Row;$ri -lt $item.Row+$item.RowSpan;$ri++){$widths[$ri]+=$item.Width}
+        }
+        foreach($rowWidth in $widths){if($rowWidth -ne $drawn){throw 'Imported table grid and stored width disagree.'}}
+        Set-ScopedOuterMarginFit $outside 'left' 'right' ($width-$drawn)
+        $MarginsAdjusted.Value=$true
+        $occupied=$drawn+(Get-ScopedXmlInteger $outside 'left')+(Get-ScopedXmlInteger $outside 'right')
+    }
     if($occupied+$offset -gt $width){
         # Imported originals can exceed the body by a few HWP units solely in
         # outside whitespace. Never extend this exception to the drawn table,
@@ -478,8 +663,25 @@ function Assert-ScopedTableBounds {
     $allVertical=$lists.Count -gt 0 -and @($lists|Where-Object {$_.GetAttribute('textDirection') -cnotin @('VERTICAL','VERTICALALL')}).Count -eq 0
     if($mode -ceq 'NONE' -or $inline -cin @('1','true') -or $allVertical){
         if($size.GetAttribute('heightRelTo') -cne 'ABSOLUTE'){throw 'Indivisible table bounds require an absolute height.'}
-        [long]$extent=(Get-ScopedTableMinimumHeight $Table)+(Get-ScopedXmlInteger $outside 'top')+(Get-ScopedXmlInteger $outside 'bottom')
-        if($extent -gt $height){throw 'Indivisible table height exceeds the page writing area; enable pageBreak CELL.'}
+        [long]$drawnHeight=Get-ScopedTableMinimumHeight $Table
+        [long]$extent=$drawnHeight+(Get-ScopedXmlInteger $outside 'top')+(Get-ScopedXmlInteger $outside 'bottom')
+        if($extent -gt $height -and $FitImportedInlineMargins -and $null -ne $MarginsAdjusted -and
+           $inline -cin @('1','true') -and !$allVertical -and $extent-$height -le 567 -and $drawnHeight -le $height -and
+           (Test-ScopedImportMarginFit $Table $pos $size $columns $parentCell)){
+            # This path can only shrink whitespace. A merged row, nested table or
+            # multiline cell that needs more height still fails the usual bound.
+            Set-ScopedOuterMarginFit $outside 'top' 'bottom' ($height-$drawnHeight)
+            $MarginsAdjusted.Value=$true
+            $extent=$drawnHeight+(Get-ScopedXmlInteger $outside 'top')+(Get-ScopedXmlInteger $outside 'bottom')
+        }
+        if($extent -gt $height -and $FitImportedInlineMargins -and $SplitTallTables -and $null -ne $SplitApplied -and
+           $inline -cin @('1','true') -and $mode -cin @('NONE','TABLE','CELL') -and $lists.Count -gt 0 -and
+           (Test-ScopedImportMarginFit $Table $pos $size $columns $parentCell)){
+            Assert-ScopedSplitCandidate $Table $pos $height $width $Package
+            $SplitApplied.Value=$true
+            return
+        }
+        if($extent -gt $height){throw 'Indivisible table height exceeds the page writing area; enable pageBreak CELL or use convert-hwpx -SplitTallTables for eligible working copies.'}
     }elseif($mode -ceq 'TABLE'){
         foreach($cell in $Table.SelectNodes('hp:tr/hp:tc',$ns)){
             if((Get-ScopedCellMinimumHeight $cell)+(Get-ScopedXmlInteger $outside 'top')+(Get-ScopedXmlInteger $outside 'bottom') -gt $height){throw 'Indivisible cell height exceeds the page writing area; enable pageBreak CELL.'}
@@ -489,8 +691,21 @@ function Assert-ScopedTableBounds {
 
 function New-ScopedFormattedTable {
     param([Xml.XmlElement]$Table, $Operation, $Package, $Allocation)
-    $copy=$Table.CloneNode($true); $grid=Get-ScopedTableGrid $copy
+    $copy=$Table.CloneNode($true)
     $ns=New-ScopedNamespaces $copy.OwnerDocument
+    $pageOnly=$Operation.ContainsKey('pageBreak') -and $Operation['pageBreak'] -ceq 'CELL' -and
+        @($Operation.Keys|Where-Object {$_ -cnotin @('type','sectionIndex','tableIndex','address','pageBreak')}).Count -eq 0
+    # Pagination does not change track sizes. A variable or automatic row
+    # height is safe here if every column boundary and merged span agrees.
+    if($pageOnly){
+        $grid=Get-ScopedTableGrid $copy -AllowSpacingForBounds -MeasureMinimumHeight
+        $drawn=Get-ScopedXmlInteger (Get-ScopedOneChild $copy 'hp:sz') 'width' 1
+        $rowWidths=[long[]]::new($grid.RowCount)
+        foreach($cell in $grid.Cells){
+            for($n=$cell.Row;$n -lt $cell.Row+$cell.RowSpan;$n++){$rowWidths[$n]+=$cell.Width}
+        }
+        foreach($width in $rowWidths){if($width -ne $drawn){throw 'Table row width differs from stored extent.'}}
+    }else{$grid=Get-ScopedTableGrid $copy}
     foreach ($axis in @('columnWidthsMm','rowHeightsMm')) {
         if (-not $Operation.ContainsKey($axis)) { continue }
         $values=$Operation[$axis]; $count=if ($axis -ceq 'columnWidthsMm') {$grid.ColumnCount} else {$grid.RowCount}
@@ -523,6 +738,19 @@ function New-ScopedFormattedTable {
         $copy.SetAttribute('pageBreak',$Operation['pageBreak'])
         if($Operation['pageBreak'] -cne 'NONE'){
             $pos=Get-ScopedOneChild $copy 'hp:pos'
+            if($pos.GetAttribute('treatAsChar') -cin @('1','true')){
+                $size=Get-ScopedOneChild $copy 'hp:sz'
+                if(($size.HasAttribute('protect') -and $size.GetAttribute('protect') -cnotin @('0','false')) -or
+                   ($pos.HasAttribute('holdAnchorAndSO') -and $pos.GetAttribute('holdAnchorAndSO') -cnotin @('0','false')) -or
+                   ($pos.HasAttribute('vertRelTo') -and $pos.GetAttribute('vertRelTo') -cne 'PARA') -or
+                   ($pos.HasAttribute('vertAlign') -and $pos.GetAttribute('vertAlign') -cne 'TOP') -or
+                   ($pos.HasAttribute('horzOffset') -and $pos.GetAttribute('horzOffset') -cne '0') -or
+                   ($pos.HasAttribute('vertOffset') -and $pos.GetAttribute('vertOffset') -cne '0') -or
+                   $null -ne $Table.SelectSingleNode('ancestor::hp:tc',$ns)){throw 'Cannot detach this inline table for pagination.'}
+                $copy.SetAttribute('textWrap','TOP_AND_BOTTOM')
+                $pos.SetAttribute('affectLSpacing','0')
+                $pos.SetAttribute('allowOverlap','0')
+            }
             $pos.SetAttribute('treatAsChar','0')
             $pos.SetAttribute('flowWithText','1')
             if(-not $pos.HasAttribute('horzRelTo')){$pos.SetAttribute('horzRelTo','COLUMN')}
@@ -537,7 +765,7 @@ function New-ScopedFormattedTable {
     $cellFields=@{}; foreach ($key in @('verticalAlignment','textDirection','lineWrap','style','textStyle','paragraphStyle')) {if ($Operation.ContainsKey($key)) {$cellFields[$key]=$Operation[$key]}}
     foreach ($cell in $grid.Cells) { Assert-ScopedEditContext $cell.Node; if ($cellFields.Count -gt 0) {Set-ScopedCellFormat $cell.Node $cellFields $Package $Allocation} }
     foreach ($cache in @($copy.SelectNodes('.//hp:p/hp:linesegarray',$ns))) {$null=$cache.ParentNode.RemoveChild($cache)}
-    $null=Get-ScopedTableGrid $copy
+    $null=Get-ScopedTableGrid $copy -AllowSpacingForBounds:$pageOnly -MeasureMinimumHeight:$pageOnly
     return ,$copy
 }
 

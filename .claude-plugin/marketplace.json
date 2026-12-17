@@ -9,7 +9,7 @@
     {
       "name": "hwp-skill",
       "source": "./",
-      "description": "HWP, HWT, HWPX 문서 작업 스킬",
+      "description": "HWP, HWT, HWPX, HWTX 문서 작업 스킬",
       "homepage": "https://github.com/contentriumkorea/hwp-skill",
       "repository": "https://github.com/contentriumkorea/hwp-skill",
       "license": "MIT",
@@ -17,6 +17,7 @@
         "hwp",
         "hwt",
         "hwpx",
+        "hwtx",
         "hancom"
       ]
     }

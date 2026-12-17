@@ -187,7 +187,13 @@ fn target_paragraphs(bytes: &[u8]) -> Result<Vec<TargetParagraph>, String> {
                     {
                         return Err("Invalid HWPX picture asset reference".into());
                     }
-                } else if text_depth > 0 && empty && matches!(local.as_ref(), "tab" | "lineBreak" | "nbSpace" | "fwSpace" | "hypen") {
+                } else if text_depth > 0
+                    && empty
+                    && matches!(
+                        local.as_ref(),
+                        "tab" | "lineBreak" | "nbSpace" | "fwSpace" | "hypen"
+                    )
+                {
                     let (p, _) = *stack.last().ok_or("Image text without paragraph")?;
                     paragraphs[p].len += 1;
                 } else if text_depth > 0 {
@@ -266,6 +272,12 @@ pub(crate) struct Seen {
     target: HashSet<String>,
 }
 impl Seen {
+    pub(crate) fn include_brushes(&mut self, brushes: Vec<(u16, String)>) {
+        for (source, target) in brushes {
+            self.source.insert(source);
+            self.target.insert(target);
+        }
+    }
     pub(crate) fn compare_section(
         &mut self,
         source: &[u8],

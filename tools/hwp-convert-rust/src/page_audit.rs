@@ -9,6 +9,7 @@ struct Page {
     width: u32,
     height: u32,
     landscape: bool,
+    facing: bool,
     margins: [u32; 7],
 }
 
@@ -36,13 +37,14 @@ fn native_page(bytes: &[u8]) -> Result<Page, String> {
                 return Err("Ambiguous HWP page definition".into());
             }
             let flags = read(at + 36)?;
-            if flags & !1 != 0 {
+            if flags & !3 != 0 {
                 return Err("Unsupported HWP page attributes".into());
             }
             page = Some(Page {
                 width: read(at)?,
                 height: read(at + 4)?,
                 landscape: flags & 1 != 0,
+                facing: flags & 2 != 0,
                 margins: [
                     read(at + 8)?,
                     read(at + 12)?,
@@ -99,13 +101,16 @@ fn xml_page(bytes: &[u8]) -> Result<Page, String> {
                         "NARROWLY" => true,
                         _ => return Err("Unsupported HWPX page orientation".into()),
                     };
-                    if attribute(e, "gutterType")? != "LEFT_ONLY" {
-                        return Err("Unsupported HWPX page binding".into());
-                    }
+                    let facing = match attribute(e, "gutterType")?.as_str() {
+                        "LEFT_ONLY" => false,
+                        "LEFT_RIGHT" => true,
+                        _ => return Err("Unsupported HWPX page binding".into()),
+                    };
                     page = Some(Page {
                         width: integer(e, "width")?,
                         height: integer(e, "height")?,
                         landscape,
+                        facing,
                         margins: [0; 7],
                     });
                     page_depth = Some(depth);
@@ -179,5 +184,10 @@ mod tests {
         assert!(compare_section(&native, xml.replace("NARROWLY", "WIDELY").as_bytes()).is_err());
         native[40..44].copy_from_slice(&3u32.to_le_bytes());
         assert!(compare_section(&native, xml.as_bytes()).is_err());
+        compare_section(&native, xml.replace("LEFT_ONLY", "LEFT_RIGHT").as_bytes()).unwrap();
+        native[40..44].copy_from_slice(&5u32.to_le_bytes());
+        assert!(
+            compare_section(&native, xml.replace("LEFT_ONLY", "LEFT_RIGHT").as_bytes()).is_err()
+        );
     }
 }

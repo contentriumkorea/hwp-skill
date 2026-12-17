@@ -18,6 +18,8 @@ param(
     [string]$WorkDirectory,
     [ValidateSet('full','compact')][string]$ResultDetail = 'full',
     [switch]$NewDocument,
+    [switch]$SplitTallTables,
+    [switch]$FitWideTables,
     [switch]$ApproveAdvanced,
     [string[]]$InputPaths,
     [string]$InputDirectory,
@@ -137,7 +139,7 @@ try {
             Assert-HwpCliValue -Value $LiteralPath -Name 'LiteralPath'
             Assert-HwpCliValue -Value $OutputPath -Name 'OutputPath'
             Import-Module (Join-Path $libraryRoot 'HwpInputConvert.psm1') -ErrorAction Stop
-            Invoke-HwpToHwpx -LiteralPath $LiteralPath -OutputPath $OutputPath
+            Invoke-HwpToHwpx -LiteralPath $LiteralPath -OutputPath $OutputPath -SplitTallTables:$SplitTallTables -FitWideTables:$FitWideTables
             break
         }
         'validate-plan' {

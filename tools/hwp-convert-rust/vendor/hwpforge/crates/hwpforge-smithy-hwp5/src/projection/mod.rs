@@ -675,13 +675,16 @@ fn recover_picture_geometry(
     // flip, rotation, brightness, effects, or nondefault border. Preserve
     // nothing by assumption when an unfamiliar variant is encountered.
     const STANDARD_BORDER: [u8; 12] = [0, 0, 0, 0, 0x21, 0, 0, 0, 0x40, 0, 0, 0xd1];
-    if component.flags != 0x2408_0000 || component.group_and_version != [0, 0, 1, 0]
+    let legacy = component.flags == 0x0008_0000 && wire.trailer.len() == 17
+        && wire.border == [255,255,255,255,27,1,0,0,64,0,0,0]
+        && common.description.is_empty();
+    if (!legacy && component.flags != 0x2408_0000) || component.group_and_version != [0, 0, 1, 0]
         || component.angle != 0 || wire.brightness != 0 || wire.contrast != 0 || wire.effect != 0
         || common.z_order < 0 || common.page_break_protection != 0
         || common.description.chars().any(|c| !matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
-        || (wire.border != [0; 12] && wire.border != STANDARD_BORDER)
-        || wire.trailer.len() != 18 || wire.trailer[0] != 0
-        || wire.trailer[5..9] != [0; 4] || wire.trailer[17] != 0
+        || (!legacy && wire.border != [0; 12] && wire.border != STANDARD_BORDER)
+        || (!legacy && wire.trailer.len() != 18) || wire.trailer[0] != 0
+        || wire.trailer[5..9] != [0; 4] || (!legacy && wire.trailer[17] != 0)
         || component.original_size.iter().chain(component.current_size.iter()).any(|n| *n <= 0)
     {
         return None;
@@ -897,7 +900,25 @@ fn image_placement_from_wire(
     warnings: &mut Vec<Hwp5Warning>,
 ) -> ObjectPlacement {
     let _ = context;
-    object_placement_from_ctrl_properties(ctrl_properties, geometry.x, geometry.y, warnings)
+    let mut placement = object_placement_from_ctrl_properties(ctrl_properties, geometry.x, geometry.y, warnings);
+    // Preserve the stored HWP position even for inline pictures. Libre defaults
+    // would silently lose column anchoring and the two independent flow flags.
+    placement.flow_with_text = placement.vert_rel_to == ObjectRelativeTo::Para && ctrl_properties & 0x2000 != 0;
+    placement.allow_overlap = ctrl_properties & 0x4000 != 0;
+    placement.horz_rel_to = horz_relative_to_from_bits((ctrl_properties >> 8) & 3);
+    if ctrl_properties & 1 == 0 {
+        placement.text_wrap = match (ctrl_properties >> 21) & 7 {
+            0 => ObjectTextWrap::Square,
+            1 => ObjectTextWrap::TopAndBottom,
+            2 => ObjectTextWrap::BehindText,
+            3 => ObjectTextWrap::InFrontOfText,
+            _ => placement.text_wrap,
+        };
+        if (ctrl_properties >> 21) & 7 != 0 {
+            placement.text_flow = ObjectTextFlow::BothSides;
+        }
+    }
+    placement
 }
 
 fn project_paragraph_with_images(
@@ -906,12 +927,6 @@ fn project_paragraph_with_images(
     image_context: ImageProjectionContext,
     field_hints: Option<&mut SectionProjectionHints>,
 ) -> ProjectedParagraph {
-    // HWP character-shape offsets count the eight-unit section/column
-    // markers even though those markers are absent from flattened text.
-    // Restrict normalization to simple paragraphs for which the existing
-    // wire ledger unambiguously describes the whole coordinate mapping.
-    let normalized = normalize_simple_section_char_runs(hwp_para);
-    let hwp_para = normalized.as_ref().unwrap_or(hwp_para);
     let mut projected = if !paragraph_needs_structural_projection(hwp_para) {
         ProjectedParagraph {
             paragraph: project_paragraph_with_images_flat(
@@ -979,21 +994,57 @@ fn preserve_empty_paragraph_mark(source: &Hwp5Paragraph, target: &mut Paragraph)
     }
 }
 
-fn normalize_simple_section_char_runs(hwp_para: &Hwp5Paragraph) -> Option<Hwp5Paragraph> {
+fn normalize_flat_char_runs(para: &Hwp5Paragraph) -> Option<Vec<Hwp5CharShapeRun>> {
     use crate::schema::section::TextSegment;
-    if hwp_para.char_shape_runs.len() < 2
-        || !hwp_para.text_segments.iter().any(|s| matches!(s, TextSegment::SectionColumnDef { .. }))
-        || hwp_para.text_segments.iter().any(|s| !matches!(s, TextSegment::Text(_) | TextSegment::SectionColumnDef { .. } | TextSegment::ParaBreak))
-        || paragraph_needs_structural_projection(hwp_para)
+    if para.char_shape_runs.len() < 2 || !para.silent_wires.is_empty() ||
+        !para.text_segments.iter().any(|s| matches!(s, TextSegment::SectionColumnDef { .. }
+            | TextSegment::ControlRef { .. } | TextSegment::ExtendedControlRef { .. }
+            | TextSegment::Tab { .. }))
     {
         return None;
     }
-    let map = build_flat_ledger(hwp_para).ok()?;
-    let mut normalized = hwp_para.clone();
-    for run in &mut normalized.char_shape_runs {
-        run.position = map.to_core(run.position).ok()?;
+    // Wire offsets count eight words per tab and object. The flat text
+    // contains one character for each (including U+FFFC before projection),
+    // but no character for section or column controls. Move both cursors
+    // once and reject starts inside a control or a UTF-16 surrogate pair.
+    let mut runs = para.char_shape_runs.clone();
+    let mut iter = runs.iter_mut().peekable();
+    let (mut wire, mut flat) = (0u32, 0u32);
+    let mut text = para.text.chars();
+    for segment in &para.text_segments {
+        let (units, projected) = match segment {
+            TextSegment::Text(value) => {
+                for c in value.chars() {
+                    if text.next()? != c || c == '\u{fffc}' { return None; }
+                    while iter.peek().is_some_and(|r| r.position == wire) {
+                        iter.next()?.position = flat;
+                    }
+                    wire = wire.checked_add(c.len_utf16() as u32)?;
+                    flat = flat.checked_add(c.len_utf16() as u32)?;
+                }
+                continue;
+            }
+            TextSegment::SectionColumnDef { .. } => (8, None),
+            TextSegment::ControlRef { .. } | TextSegment::ExtendedControlRef { .. } => (8, Some('\u{fffc}')),
+            TextSegment::Tab { .. } => (8, Some('\t')),
+            TextSegment::LineBreak => (1, Some('\n')),
+            TextSegment::NonBreakingSpace => (1, Some('\u{a0}')),
+            TextSegment::FwSpace => (1, Some('\u{3000}')),
+            TextSegment::Hyphen => (1, Some('-')),
+            TextSegment::ParaBreak => (1, None),
+            TextSegment::FieldBegin { .. } | TextSegment::FieldEnd => return None,
+        };
+        while iter.peek().is_some_and(|r| r.position == wire) {
+            iter.next()?.position = flat;
+        }
+        if let Some(expected) = projected {
+            if text.next()? != expected { return None; }
+            flat = flat.checked_add(1)?;
+        }
+        wire = wire.checked_add(units)?;
     }
-    Some(normalized)
+    if iter.next().is_some() || text.next().is_some() { return None; }
+    Some(runs)
 }
 
 /// Walks `text_segments` collecting non-default inline tab attributes
@@ -1089,6 +1140,8 @@ fn project_paragraph_with_images_flat(
     image_context: ImageProjectionContext,
 ) -> Paragraph {
     let mut runs: Vec<Run> = Vec::new();
+    let normalized = normalize_flat_char_runs(hwp_para);
+    let shapes = normalized.as_deref().unwrap_or(&hwp_para.char_shape_runs);
     // Marker-header controls (secd / cold / %bmk / %hlk / %xrf / bokm /
     // pgnp) are consumed by `SectionColumnDef` / `FieldBegin` text
     // segments in the structural path, never by `ControlRef`
@@ -1121,7 +1174,7 @@ fn project_paragraph_with_images_flat(
         if ch == '\u{FFFC}' {
             runs.extend(project_text_segment(
                 &hwp_para.text,
-                &hwp_para.char_shape_runs,
+                shapes,
                 segment_start_utf16,
                 current_utf16,
             ));
@@ -1131,7 +1184,7 @@ fn project_paragraph_with_images_flat(
                     control,
                     projection_images,
                     image_context,
-                    char_shape_at(hwp_para, current_utf16),
+                    CharShapeIndex::new(char_shape_id_at_position(shapes, current_utf16) as usize),
                 ) {
                     runs.push(run);
                 }
@@ -1147,7 +1200,7 @@ fn project_paragraph_with_images_flat(
 
     runs.extend(project_text_segment(
         &hwp_para.text,
-        &hwp_para.char_shape_runs,
+        shapes,
         segment_start_utf16,
         current_utf16,
     ));
@@ -4224,13 +4277,31 @@ mod tests {
             TextSegment::Text("A😀B".into()),
             TextSegment::ParaBreak,
         ];
-        let normalized = normalize_simple_section_char_runs(&p).unwrap();
-        assert_eq!(normalized.char_shape_runs.iter().map(|r| (r.position, r.char_shape_id)).collect::<Vec<_>>(), vec![(0, 7), (0, 8), (3, 9)]);
+        let normalized = normalize_flat_char_runs(&p).unwrap();
+        assert_eq!(normalized.iter().map(|r| (r.position, r.char_shape_id)).collect::<Vec<_>>(), vec![(0, 7), (0, 8), (3, 9)]);
         p.char_shape_runs[1].position = 5; // inside an eight-unit marker
-        assert!(normalize_simple_section_char_runs(&p).is_none());
+        assert!(normalize_flat_char_runs(&p).is_none());
         p.char_shape_runs[1].position = 16;
         p.text_segments.insert(2, TextSegment::ControlRef { extra: [0; 14] });
-        assert!(normalize_simple_section_char_runs(&p).is_none());
+        assert!(normalize_flat_char_runs(&p).is_none());
+    }
+
+    #[test]
+    fn normalizes_tabs_and_inline_object_anchors() {
+        use crate::schema::section::TextSegment;
+        let mut p = _make_paragraph_with_runs("A\t😀\u{fffc}B", [0, 1, 9, 11, 19].into_iter()
+            .map(|position| Hwp5CharShapeRun { position, char_shape_id: position }).collect());
+        p.text_segments = vec![
+            TextSegment::Text("A".into()), TextSegment::Tab { extra: [0; 14] },
+            TextSegment::Text("😀".into()), TextSegment::ControlRef { extra: [0; 14] },
+            TextSegment::Text("B".into()), TextSegment::ParaBreak,
+        ];
+        let runs = normalize_flat_char_runs(&p).unwrap();
+        assert_eq!(runs.iter().map(|r| r.position).collect::<Vec<_>>(), [0, 1, 2, 4, 5]);
+        assert_eq!(char_shape_id_at_position(&runs, 4), 11);
+        assert_eq!(char_shape_id_at_position(&runs, 5), 19);
+        p.char_shape_runs[3].position = 10;
+        assert!(normalize_flat_char_runs(&p).is_none());
     }
 
     #[test]

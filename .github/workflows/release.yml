@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to release (for example v2.12.2)
+        description: Existing version tag to release (for example v2.13.0)
         required: true
         type: string
 permissions:

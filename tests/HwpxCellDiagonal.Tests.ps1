@@ -31,7 +31,18 @@ Describe 'Public cell diagonal pipeline integration' {
         $border.SelectSingleNode('*[local-name()="backSlash"]').GetAttribute('type')|Should BeExactly $Back
         $header.SelectSingleNode('//*[local-name()="borderFill" and @id="2"]').OuterXml|Should BeExactly $before.Xml['Contents/header.xml'].SelectSingleNode('//*[local-name()="borderFill" and @id="2"]').OuterXml
         $header.SelectSingleNode('//*[local-name()="borderFills"]').GetAttribute('itemCnt')|Should Be '3'
-        foreach($part in $before.Parts.Keys){if($part -cin @('Contents/header.xml','Contents/section0.xml') -or $part -match '^Preview/'){continue};[Convert]::ToBase64String($after.Parts[$part].Bytes)|Should BeExactly ([Convert]::ToBase64String($before.Parts[$part].Bytes))}
+        # Remove exactly the stale preview declaration. Every other container
+        # entry and every unrelated payload must survive the edit.
+        $container='META-INF/container.xml'
+        $expected=$before.Xml[$container].CloneNode($true)
+        $preview=$expected.SelectSingleNode('//*[local-name()="rootfile" and @full-path="Preview/PrvText.txt"]')
+        $null=$preview.ParentNode.RemoveChild($preview)
+        $after.Xml[$container].DocumentElement.OuterXml|Should BeExactly $expected.DocumentElement.OuterXml
+        foreach($part in $before.Parts.Keys){
+            if($part -cin @('Contents/header.xml','Contents/section0.xml',$container)){continue}
+            if($part -match '^Preview/'){$after.Parts.ContainsKey($part)|Should Be $false;continue}
+            [Convert]::ToBase64String($after.Parts[$part].Bytes)|Should BeExactly ([Convert]::ToBase64String($before.Parts[$part].Bytes))
+        }
         $inspection=Get-HwpxPackageInspection -LiteralPath $f.Output;($inspection.Errors -join '; ')|Should Be ''
         (Get-FileHash $f.Source).Hash|Should Be $hash
     }

@@ -50,20 +50,41 @@ fn native(bytes: &[u8]) -> Result<Vec<Placement>, String> {
         }
         let inline = prop & 1 != 0;
         let (wrap, flow, vert, horz, flow_text, overlap, y, x) = if inline {
-            if prop != 0x042A0311 || i32at(8) != 0 || i32at(12) != 0 {
+            if !matches!(
+                prop,
+                0x042A0311 | 0x042A2311 | 0x042A2211 | 0x042A6311 | 0x040A2311 | 0x040A6311
+            ) || i32at(8) != 0
+                || i32at(12) != 0
+            {
                 return Err("Unsupported HWP inline picture".into());
             }
-            (3, 0, 2, 3, false, false, 0, 0)
+            (
+                3,
+                0,
+                2,
+                ((prop >> 8) & 3) as u8,
+                prop & 0x2000 != 0,
+                prop & 0x4000 != 0,
+                0,
+                0,
+            )
         } else {
             let v = ((prop >> 3) & 3) as u8;
             let h = ((prop >> 8) & 3) as u8;
-            let w = ((prop >> 21) & 7) as u8;
-            if v > 2 || w > 5 {
+            // Native HWP wrap values differ from the HWPX enumeration.
+            let w = match (prop >> 21) & 7 {
+                0 => 0,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                _ => return Err("Unverified floating picture wrap".into()),
+            };
+            if v > 2 {
                 return Err("Unsupported HWP picture placement".into());
             }
             let f = if w <= 2 { ((prop >> 24) & 3) as u8 } else { 0 };
             let follow = v == 2 && ((prop >> 13) & 1) != 0;
-            let overlap = !follow && ((prop >> 14) & 1) != 0;
+            let overlap = ((prop >> 14) & 1) != 0;
             (w, f, v, h, follow, overlap, i32at(8), i32at(12))
         };
         let margin = std::array::from_fn(|i| u16::from_le_bytes([p[28 + 2 * i], p[29 + 2 * i]]));

@@ -1,7 +1,7 @@
 {
   "name": "hwp-skill",
-  "version": "2.12.2",
-  "released": "2026-12-11",
+  "version": "2.13.0",
+  "released": "2026-12-17",
   "planVersions": ["1.0", "2.0"],
   "portableRuntime": "PowerShell 7.2+",
   "windowsRuntime": "Windows PowerShell 5.1 or PowerShell 7.2+"

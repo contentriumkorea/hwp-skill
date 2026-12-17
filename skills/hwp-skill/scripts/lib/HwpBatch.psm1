@@ -83,7 +83,7 @@ function Resolve-HwpBatchInputs {
             $found = @(
                 Get-ChildItem @parameters |
                     Where-Object {
-                        $_.Extension.ToLowerInvariant() -in '.hwp','.hwt','.hwpx' -and
+                        $_.Extension.ToLowerInvariant() -in '.hwp','.hwt','.hwpx','.hwtx' -and
                         -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
                     } |
                     Sort-Object FullName
@@ -110,8 +110,8 @@ function Resolve-HwpBatchInputs {
             try {
                 $resolved = (Resolve-Path -LiteralPath ([string]$pathValue) -ErrorAction Stop).Path
                 if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) { throw '입력 경로가 파일이 아닙니다.' }
-                if ([IO.Path]::GetExtension($resolved).ToLowerInvariant() -notin '.hwp','.hwt','.hwpx') {
-                    throw 'HWP, HWT 또는 HWPX 파일만 일괄 처리할 수 있습니다.'
+                if ([IO.Path]::GetExtension($resolved).ToLowerInvariant() -notin '.hwp','.hwt','.hwpx','.hwtx') {
+                    throw 'HWP, HWT, HWPX 또는 HWTX 파일만 일괄 처리할 수 있습니다.'
                 }
                 if ($seen.Add($resolved)) { $items.Add($resolved) }
                 else { $warnings.Add("중복 입력을 한 번만 처리합니다: $resolved") }
@@ -122,7 +122,7 @@ function Resolve-HwpBatchInputs {
         }
     }
     if ($items.Count -eq 0 -and $errors.Count -eq 0) {
-        $warnings.Add('처리할 HWP, HWT 또는 HWPX 파일이 없습니다.')
+        $warnings.Add('처리할 HWP, HWT, HWPX 또는 HWTX 파일이 없습니다.')
     }
     $data = [pscustomobject]@{
         InputDirectory = $resolvedDirectory

@@ -138,6 +138,17 @@ pub fn parse_picture_component(data: &[u8]) -> Result<PictureComponent, PictureW
 /// # Errors
 /// Rejects truncation, unsupported headers and invalid UTF-16 descriptions.
 pub fn parse_picture_common(data: &[u8]) -> Result<PictureCommon, PictureWireError> {
+    // HWP 5.0.5.0 permits the legacy common header without a description.
+    // It is accepted only with the matching legacy component and picture tail.
+    if data.len() == 44 && data.starts_with(b" osg") && data[40..44] == [0; 4] {
+        return Ok(PictureCommon {
+            z_order: i32_at(data, 24),
+            outer_margin: [u16_at(data, 28), u16_at(data, 30), u16_at(data, 32), u16_at(data, 34)],
+            object_id: u32::from_le_bytes(data[36..40].try_into().unwrap()),
+            page_break_protection: 0,
+            description: String::new(),
+        });
+    }
     if data.len() < 46 { return Err(PictureWireError::Truncated); }
     if &data[..4] != b" osg" { return Err(PictureWireError::Unsupported); }
     let units = u16_at(data, 44) as usize;

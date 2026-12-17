@@ -70,7 +70,9 @@ fn native_paragraphs(bytes: &[u8]) -> Result<Vec<(usize, Vec<(usize, u32)>, bool
     let mut out = Vec::new();
     for p in paras {
         let text = p.text.unwrap_or(&[]);
-        let begins_with_object = text.get(..2).is_some_and(|b| matches!(u16::from_le_bytes([b[0], b[1]]), 11 | 12));
+        let begins_with_object = text
+            .get(..2)
+            .is_some_and(|b| matches!(u16::from_le_bytes([b[0], b[1]]), 11 | 12));
         let (map, len) = position_map(text)?;
         let bytes = p.runs.ok_or("Missing HWP font runs")?;
         if bytes.len() % 8 != 0 || bytes.is_empty() {
@@ -94,6 +96,8 @@ fn native_paragraphs(bytes: &[u8]) -> Result<Vec<(usize, Vec<(usize, u32)>, bool
 
 #[derive(Default)]
 struct XmlPara {
+    inline: bool,
+    fonts: Vec<u32>,
     len: usize,
     runs: Vec<(usize, u32)>,
 }
@@ -103,12 +107,24 @@ fn font_differences(a: &Font, b: &Font) -> Vec<&'static str> {
     let mut fields = Vec::new();
     macro_rules! check {
         ($field:ident) => {
-            if a.$field != b.$field { fields.push(stringify!($field)); }
+            if a.$field != b.$field {
+                fields.push(stringify!($field));
+            }
         };
     }
-    check!(names); check!(height); check!(bold); check!(italic); check!(effects);
-    check!(text_color); check!(shade_color); check!(underline); check!(strikeout); check!(ratio);
-    check!(spacing); check!(relative); check!(offset);
+    check!(names);
+    check!(height);
+    check!(bold);
+    check!(italic);
+    check!(effects);
+    check!(text_color);
+    check!(shade_color);
+    check!(underline);
+    check!(strikeout);
+    check!(ratio);
+    check!(spacing);
+    check!(relative);
+    check!(offset);
     fields
 }
 
@@ -139,12 +155,27 @@ fn xml_paragraphs(bytes: &[u8]) -> Result<Vec<XmlPara>, String> {
                 {
                     let p = &mut paras[stack.last().unwrap().0];
                     p.runs.push((p.len, id(e, "charPrIDRef")?));
+                } else if !stack.is_empty()
+                    && matches!(
+                        local.as_ref(),
+                        "compose" | "dutmal" | "indexmark" | "bookmark" | "autoNum" | "fieldBegin"
+                    )
+                {
+                    paras[stack.last().unwrap().0].inline = true;
+                } else if local.as_ref() == "charPr" && !stack.is_empty() {
+                    let font = id(e, "prIDRef")?;
+                    if font != u32::MAX {
+                        paras[stack.last().unwrap().0].fonts.push(font);
+                    }
                 } else if local.as_ref() == "t" && !stack.is_empty() && !empty {
                     text_depth += 1;
                 } else if text_depth > 0
                     && !stack.is_empty()
                     && empty
-                    && matches!(local.as_ref(), "tab" | "lineBreak" | "nbSpace" | "fwSpace" | "hypen")
+                    && matches!(
+                        local.as_ref(),
+                        "tab" | "lineBreak" | "nbSpace" | "fwSpace" | "hypen"
+                    )
                 {
                     paras[stack.last().unwrap().0].len += 1;
                 } else if text_depth > 0 && !stack.is_empty() {
@@ -228,6 +259,20 @@ impl Styles {
             {
                 return Err("Invalid paragraph font runs".into());
             }
+            // A compose/annotation may have no ordinary text at all. Projection
+            // verifies its exact style IDs, so validate the resources too.
+            if b.inline {
+                for &key in b.fonts.iter().chain(b.runs.iter().map(|(_, key)| key)) {
+                    let src = self
+                        .source
+                        .get(key as usize)
+                        .ok_or("Missing HWP inline font")?;
+                    let dest = self.target.get(&key).ok_or("Missing HWPX inline font")?;
+                    if src != dest {
+                        return Err("Inline font resources differ".into());
+                    }
+                }
+            }
             let mut points: Vec<usize> = a
                 .iter()
                 .chain(b.runs.iter())
@@ -241,12 +286,25 @@ impl Styles {
             // as well as the separate terminal mark. A missing second run may
             // be folded only if both source fonts are semantically identical.
             if *len == 0 && *begins_with_object && a.len() > 1 {
-                let first = self.source.get(a[0].1 as usize).ok_or("Missing HWP font style")?;
-                let last = self.source.get(a[a.len()-1].1 as usize).ok_or("Missing HWP font style")?;
+                let first = self
+                    .source
+                    .get(a[0].1 as usize)
+                    .ok_or("Missing HWP font style")?;
+                let last = self
+                    .source
+                    .get(a[a.len() - 1].1 as usize)
+                    .ok_or("Missing HWP font style")?;
                 if first != last {
-                    if b.runs.len() < 2 { return Err("HWPX object and paragraph mark fonts are not independently represented".into()); }
-                    let actual = self.target.get(&b.runs[0].1).ok_or("Missing HWPX font style")?;
-                    if first != actual { return Err("HWP and HWPX object run font properties differ".into()); }
+                    if b.runs.len() < 2 {
+                        return Err("HWPX object and paragraph mark fonts are not independently represented".into());
+                    }
+                    let actual = self
+                        .target
+                        .get(&b.runs[0].1)
+                        .ok_or("Missing HWPX font style")?;
+                    if first != actual {
+                        return Err("HWP and HWPX object run font properties differ".into());
+                    }
                 }
             }
             points.sort_unstable();
@@ -341,9 +399,10 @@ mod tests {
         let good = br#"<s><p><run charPrIDRef="10"><t>A</t></run><run charPrIDRef="20"><t>B</t></run></p></s>"#;
         styles.compare_section(&body, good).unwrap();
         let bad = br#"<s><p><run charPrIDRef="10"><t>A</t></run><run charPrIDRef="10"><t>B</t></run></p></s>"#;
-        assert!(styles.compare_section(&body, bad).unwrap_err().starts_with(
-            "HWP and HWPX font properties differ: height;"
-        ));
+        assert!(styles
+            .compare_section(&body, bad)
+            .unwrap_err()
+            .starts_with("HWP and HWPX font properties differ: height;"));
 
         // A control has one font but the final paragraph mark has another.
         // Hancom-saved HWP/HWPX examples have this shape around a table.
@@ -362,14 +421,26 @@ mod tests {
             runs.extend_from_slice(&value.to_le_bytes());
         }
         record(0x44, &runs);
-        let good = br#"<s><p><run charPrIDRef="10"><tbl/></run><run charPrIDRef="20"><t/></run></p></s>"#;
+        let good =
+            br#"<s><p><run charPrIDRef="10"><tbl/></run><run charPrIDRef="20"><t/></run></p></s>"#;
         styles.compare_section(&body, good).unwrap();
         // The first control run matches, but the paragraph mark does not.
-        let bad = br#"<s><p><run charPrIDRef="10"><tbl/></run><run charPrIDRef="10"><t/></run></p></s>"#;
-        assert!(styles.compare_section(&body, bad).unwrap_err().contains("empty=true"));
-        let bad_object = br#"<s><p><run charPrIDRef="20"><tbl/></run><run charPrIDRef="20"><t/></run></p></s>"#;
-        assert!(styles.compare_section(&body, bad_object).unwrap_err().contains("object run"));
+        let bad =
+            br#"<s><p><run charPrIDRef="10"><tbl/></run><run charPrIDRef="10"><t/></run></p></s>"#;
+        assert!(styles
+            .compare_section(&body, bad)
+            .unwrap_err()
+            .contains("empty=true"));
+        let bad_object =
+            br#"<s><p><run charPrIDRef="20"><tbl/></run><run charPrIDRef="20"><t/></run></p></s>"#;
+        assert!(styles
+            .compare_section(&body, bad_object)
+            .unwrap_err()
+            .contains("object run"));
         let missing_object_font = br#"<s><p><run charPrIDRef="20"><tbl/></run></p></s>"#;
-        assert!(styles.compare_section(&body, missing_object_font).unwrap_err().contains("independently represented"));
+        assert!(styles
+            .compare_section(&body, missing_object_font)
+            .unwrap_err()
+            .contains("independently represented"));
     }
 }

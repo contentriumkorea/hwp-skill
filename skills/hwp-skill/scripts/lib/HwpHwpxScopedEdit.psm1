@@ -230,9 +230,8 @@ function Get-ScopedStyleIds {
 
 function Get-ScopedTextElement {
     param([Xml.XmlElement]$Run, [string]$Location)
-    $elements = @($Run.ChildNodes | Where-Object { $_.NodeType -notin @('Whitespace','SignificantWhitespace') })
-    if ($elements.Count -ne 1 -or $elements[0].NodeType -ne 'Element' -or
-        $elements[0].LocalName -cne 't' -or $elements[0].NamespaceURI -cne $script:ScopedHp) {
+    $elements = @(Get-ScopedRunTextNodes $Run)
+    if ($elements.Count -ne 1) {
         throw "$Location requires one hp:t; control-bearing or ambiguous runs are blocked."
     }
     foreach ($child in $elements[0].ChildNodes) {
@@ -333,8 +332,20 @@ function Get-ScopedOneChild {
 }
 
 function Get-ScopedTableGrid {
-    param([Xml.XmlElement]$Table,[switch]$AllowSpacingForBounds)
+    param([Xml.XmlElement]$Table,[switch]$AllowSpacingForBounds,[switch]$MeasureWidthsOnly,[switch]$MeasureMinimumHeight)
     $ns = New-ScopedNamespaces $Table.OwnerDocument
+    if($MeasureWidthsOnly -and (!$AllowSpacingForBounds -or $Table.GetAttribute('pageBreak') -cne 'CELL' -or
+       (Get-ScopedOneChild $Table 'hp:pos').GetAttribute('treatAsChar') -cnotin @('0','false'))){
+        throw 'Width-only measurement requires a splittable table.'
+    }
+    # Stored cell heights in a native form are minimums and may be zero
+    # (auto). Only the read-only bounds solver may use that interpretation.
+    # Any row/column edit still requires consistent, positive track sizes.
+    if($MeasureMinimumHeight -and (!$AllowSpacingForBounds -or $Table.GetAttribute('cellSpacing') -cne '0')){
+        throw 'Minimum-height measurement requires a zero-spacing bounds check.'
+    }
+    $variableHeight=$MeasureWidthsOnly -or $MeasureMinimumHeight
+    $minimumHeight=if($variableHeight){0}else{1}
     $rowCount = Get-ScopedXmlInteger $Table 'rowCnt' 1 256
     $columnCount = Get-ScopedXmlInteger $Table 'colCnt' 1 256
     if ($rowCount*$columnCount -gt 4096) { throw 'Table exceeds 4096 grid positions.' }
@@ -342,7 +353,22 @@ function Get-ScopedTableGrid {
     foreach ($flag in @('protect','lock')) {
         if ($Table.HasAttribute($flag) -and $Table.GetAttribute($flag) -cnotin @('0','false')) { throw "Protected table: $flag." }
     }
-    if ($Table.SelectNodes('hp:cellzoneList',$ns).Count -gt 0) { throw 'Table cellzone overrides require a separate editor.' }
+    $zones=$Table.SelectNodes('hp:cellzoneList',$ns)
+    if ($zones.Count -gt 0) {
+        # Measuring the grid does not change zone addresses. Structural edits
+        # still require a separate remapper for these immutable ranges.
+        if(-not $AllowSpacingForBounds){throw 'Table cellzone overrides require a separate editor.'}
+        $ranges=$zones[0].SelectNodes('hp:cellzone',$ns)
+        if($zones.Count -ne 1 -or $ranges.Count -lt 1 -or $ranges.Count -gt 4096 -or
+           $ranges.Count -ne $zones[0].SelectNodes('*',$ns).Count){throw 'Invalid table cellzone list.'}
+        foreach($range in $ranges){
+            $top=Get-ScopedXmlInteger $range 'startRowAddr' 0 ($rowCount-1)
+            $left=Get-ScopedXmlInteger $range 'startColAddr' 0 ($columnCount-1)
+            $null=Get-ScopedXmlInteger $range 'endRowAddr' $top ($rowCount-1)
+            $null=Get-ScopedXmlInteger $range 'endColAddr' $left ($columnCount-1)
+            $null=Get-ScopedXmlInteger $range 'borderFillIDRef' 1 65535
+        }
+    }
     $rows = $Table.SelectNodes('hp:tr',$ns)
     if ($rows.Count -ne $rowCount) { throw 'Table rowCnt does not match direct rows.' }
     $grid = @{}
@@ -360,7 +386,7 @@ function Get-ScopedTableGrid {
             $rs = Get-ScopedXmlInteger $span 'rowSpan' 1 256
             $cs = Get-ScopedXmlInteger $span 'colSpan' 1 256
             $w = Get-ScopedXmlInteger $size 'width' 1
-            $h = Get-ScopedXmlInteger $size 'height' 1
+            $h = Get-ScopedXmlInteger $size 'height' $minimumHeight
             if ($row -ne $r -or $column -le $lastColumn -or [long]$row+$rs -gt $rowCount -or [long]$column+$cs -gt $columnCount) {
                 throw 'Table cell address/span is unordered or out of range.'
             }
@@ -377,7 +403,7 @@ function Get-ScopedTableGrid {
                 if ($widths[$column] -ne 0 -and $widths[$column] -ne $w) { throw 'Inconsistent table column widths.' }
                 $widths[$column] = $w
             }
-            if ($rs -eq 1) {
+            if ($rs -eq 1 -and !$variableHeight) {
                 if ($heights[$row] -ne 0 -and $heights[$row] -ne $h) { throw 'Inconsistent table row heights.' }
                 $heights[$row] = $h
             }
@@ -386,14 +412,15 @@ function Get-ScopedTableGrid {
     }
     if ($grid.Count -ne $rowCount*$columnCount) { throw 'Table occupancy contains missing cells.' }
     $model = @{Rows=$rows;Cells=$cells;Occupancy=$grid;Widths=$widths;Heights=$heights;RowCount=$rowCount;ColumnCount=$columnCount}
-    Assert-ScopedGridDimensions $model
+    Assert-ScopedGridDimensions $model -WidthsOnly:$variableHeight
     return $model
 }
 
 function Assert-ScopedGridDimensions {
-    param($Grid)
+    param($Grid,[switch]$WidthsOnly)
     foreach ($cell in $Grid.Cells) {
         foreach ($axis in @('Width','Height')) {
+            if($WidthsOnly -and $axis -ceq 'Height'){continue}
             $start = if ($axis -ceq 'Width') {$cell.Column} else {$cell.Row}
             $count = if ($axis -ceq 'Width') {$cell.ColumnSpan} else {$cell.RowSpan}
             $sizes = if ($axis -ceq 'Width') {$Grid.Widths} else {$Grid.Heights}
@@ -975,14 +1002,18 @@ function Get-ScopedNodeXPath {
 }
 
 function Assert-ScopedEditContext {
-    param([Xml.XmlElement]$Node)
+    param([Xml.XmlElement]$Node, [switch]$TextOnly)
     $current = $Node
     while ($current.ParentNode -is [Xml.XmlElement]) {
+        $textContainer = $TextOnly -and $current.LocalName -cin @('drawText','footNote','endNote')
+        if ($textContainer -and $current.LocalName -ceq 'drawText' -and $current.ParentNode.LocalName -cnotin @('rect','ellipse')) {
+            throw 'Unsupported shape text container.'
+        }
         if ($current.NamespaceURI -cne $script:ScopedHp -or
-            $current.LocalName -cnotin @('t','p','run','tbl','tr','tc','subList','ctrl','header','footer','pic','rect','ellipse','line')) {
+            (-not $textContainer -and $current.LocalName -cnotin @('t','p','run','tbl','tr','tc','subList','ctrl','header','footer','pic','rect','ellipse','line'))) {
             throw 'Address crosses an unsupported or unknown container.'
         }
-        if ($current.LocalName -cin @('tc','tbl')) {
+        if ($current.LocalName -cin @('tc','tbl') -or ($TextOnly -and $current.LocalName -cin @('drawText','rect','ellipse','footNote','endNote'))) {
             foreach ($flag in @('protect','lock','editable')) {
                 if ($current.HasAttribute($flag) -and $current.GetAttribute($flag) -cnotin @('0','false')) {
                     throw "Protected or special address ancestor: $flag."
@@ -994,7 +1025,7 @@ function Assert-ScopedEditContext {
 }
 
 function Resolve-ScopedAddress {
-    param($Value, $Package, [string]$Kind)
+    param($Value, $Package, [string]$Kind, [switch]$TextOnly)
     $address = ConvertTo-ScopedMap $Value 'address'
     Assert-ScopedKeys $address @('version','sourceSha256','part','path','kind') 'address'
     if ($address['version'] -isnot [string] -or $address['version'] -cne '1.0') { throw 'Unsupported address.version.' }
@@ -1012,7 +1043,12 @@ function Resolve-ScopedAddress {
         $node = $children[$index]
     }
     if ($node.NamespaceURI -cne $script:ScopedHp -or $node.LocalName -cne $Kind) { throw 'address.path resolves to the wrong node kind.' }
-    Assert-ScopedEditContext $node
+    if ($Kind -ceq 'fieldBegin') {
+        if ($node.ParentNode.LocalName -cne 'ctrl') { throw 'Field must belong to hp:ctrl.' }
+        Assert-ScopedEditContext $node.ParentNode
+    } else {
+        Assert-ScopedEditContext $node -TextOnly:$TextOnly
+    }
     return @{ Part=$address['part']; Node=$node }
 }
 
@@ -1029,6 +1065,7 @@ function Resolve-ScopedAddress {
 . (Join-Path $PSScriptRoot 'HwpHwpxParagraphMove.ps1')
 . (Join-Path $PSScriptRoot 'HwpHwpxNamedStyle.ps1')
 . (Join-Path $PSScriptRoot 'HwpHwpxCellDiagonal.ps1')
+. (Join-Path $PSScriptRoot 'HwpHwpxFormEdit.ps1')
 
 function Get-ScopedSteps {
     param([AllowNull()][object]$Plan, $Package)
@@ -1045,6 +1082,7 @@ function Get-ScopedSteps {
     $steps = [Collections.Generic.List[object]]::new()
     $writes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $styles = @{}
+    $fieldsByPart = @{}
     $allocation = @{}
     [long]$replacementCharacters = 0
     [long]$replacementImageBytes = 0
@@ -1072,6 +1110,8 @@ function Get-ScopedSteps {
             'set-cell-diagonal' { @('type','address','direction') }
             'sort-table-rows' { @('type','address','startRow','endRow','column','dataType','direction') }
             'replace-run-text' { @('type','sectionIndex','paragraphIndex','runIndex','text','expectedText') }
+            'replace-text-part' { @('type','address','partIndex','text','expectedText') }
+            'fill-click-here' { @('type','address','name','text','expectedText') }
             'set-run-style' { @('type','sectionIndex','paragraphIndex','runIndex','charPrIDRef') }
             'set-paragraph-style' { @('type','sectionIndex','paragraphIndex','paraPrIDRef') }
             'set-run-format' { @('type','sectionIndex','paragraphIndex','runIndex','textStyle') }
@@ -1120,6 +1160,7 @@ function Get-ScopedSteps {
         if ($addressed) {
             $kind = if ($type -cin @('merge-cells','split-cell','insert-table-row','insert-table-column','delete-table-row','delete-table-column','set-table-format','calculate-table','sort-table-rows')) {'tbl'}
                 elseif ($type -ceq 'replace-image') {'pic'}
+                elseif ($type -ceq 'fill-click-here') {'fieldBegin'}
                 elseif ($type -ceq 'set-object-format') {
                     $objectAddress=ConvertTo-ScopedMap $op['address'] 'address'
                     if(-not $objectAddress.ContainsKey('kind') -or $objectAddress['kind'] -isnot [string] -or $objectAddress['kind'] -cnotin @('pic','rect','ellipse','line')){throw 'Object address must select pic, rect, ellipse or line.'}
@@ -1127,7 +1168,7 @@ function Get-ScopedSteps {
                 }
                 elseif ($type -cin @('set-table-cell','set-cell-content','set-cell-format','insert-cell-image','insert-cell-table','set-cell-diagonal')) {'tc'}
                 elseif ($type -cin @('set-paragraph-style','set-paragraph-format','set-paragraph-content','set-paragraph-breaks','insert-paragraphs','delete-paragraph','move-paragraph','replace-paragraph-text','set-paragraph-tabs','apply-named-style')) {'p'} else {'run'}
-            $resolved = Resolve-ScopedAddress $op['address'] $Package $kind
+            $resolved = Resolve-ScopedAddress $op['address'] $Package $kind -TextOnly:($type -cin @('replace-run-text','replace-text-part'))
             $part = $resolved.Part; $addressTarget = $resolved.Node
         } else {
             $index = Get-ScopedIndex $op['sectionIndex'] "$location.sectionIndex"
@@ -1141,7 +1182,34 @@ function Get-ScopedSteps {
         $replacement = $null
         $resource = $null
         $binary = $null
-        if ($type -ceq 'set-cell-diagonal') {
+        if (!$fieldsByPart.ContainsKey($part)) { $fieldsByPart[$part]=Get-ScopedFieldIndex $xml $ns }
+        $fieldIndex=$fieldsByPart[$part]
+        if ($type -cin @('fill-click-here','replace-text-part')) {
+            Assert-ScopedFormStrings $op $location
+            $replacementCharacters += $op['text'].Length
+            if ($replacementCharacters -gt 16MB) { throw 'Cumulative replacement text exceeds 16 MiB characters.' }
+            $target = if ($type -ceq 'fill-click-here') { $addressTarget.ParentNode.ParentNode } else { $addressTarget }
+            $paragraph=$target.ParentNode
+            $value=''
+            if ($type -ceq 'fill-click-here') {
+                if (!$fieldIndex.Pairs.ContainsKey($addressTarget)) { throw 'Expected one complete top-level click-here field.' }
+                if ($fieldIndex.DuplicateIds.Contains($addressTarget.GetAttribute('id'))) { throw 'Duplicate click-here identity.' }
+                $target=Get-ScopedClickTextTarget $addressTarget $fieldIndex.Pairs[$addressTarget] $op
+                $value=$op['text']
+                # Prepare two exact, independently reopened mutations. Several
+                # fields may share the same run or paragraph in real templates.
+                $beginPath=Get-ScopedNodeXPath $addressTarget
+                if (!$writes.Add("$part|$beginPath|dirty")) { throw 'Duplicate click-here field edit.' }
+                foreach ($previous in $steps) {
+                    if ($previous.Part -ceq $part -and $null -ne $previous.Replacement -and $beginPath.StartsWith($previous.XPath+'/')) {
+                        throw 'Overlapping field and subtree edit.'
+                    }
+                }
+                $steps.Add([pscustomobject]@{Part=$part; XPath=$beginPath; Target=$addressTarget; Paragraph=$paragraph; Attribute='dirty'; Value='1'; Type=$type; Replacement=$null; Resource=$null; Binary=$null; BoundsChanged=$false})
+            } else {
+                $replacement=New-ScopedTextPartRun $target $op $allocation
+            }
+        } elseif ($type -ceq 'set-cell-diagonal') {
             $target=$addressTarget;$value=''
             $replacement=New-ScopedCellDiagonal $target $op $Package $allocation
         } elseif ($type -ceq 'apply-named-style') {
@@ -1277,7 +1345,7 @@ function Get-ScopedSteps {
                     $target = $runs[$runIndex]
                 }
             }
-            Assert-ScopedEditContext $target
+            Assert-ScopedEditContext $target -TextOnly:($type -ceq 'replace-run-text')
             if ($type -cin @('replace-run-text','set-table-cell')) {
                 $textElement = Get-ScopedTextElement $target $location
             } elseif ($type -cin @('set-run-style','set-run-format')) {
@@ -1288,7 +1356,7 @@ function Get-ScopedSteps {
                     if ($op[$key] -isnot [string] -or $op[$key].Length -gt 1MB) { throw "$location.$key must be a string up to 1 MiB characters." }
                     $null = [Xml.XmlConvert]::VerifyXmlChars($op[$key])
                 }
-                if ($textElement.InnerText -cne $op['expectedText']) { throw "$location.expectedText does not match the original run." }
+                if (-not [string]::Equals($textElement.InnerText,$op['expectedText'],[StringComparison]::Ordinal)) { throw "$location.expectedText does not match the original run." }
                 $replacementCharacters += $op['text'].Length
                 if ($replacementCharacters -gt 16MB) { throw 'Cumulative replacement text exceeds 16 MiB characters.' }
                 $target = $textElement
@@ -1306,6 +1374,11 @@ function Get-ScopedSteps {
                     if (-not $styles[$kind].Contains($value)) { throw "$location.$attribute refers to an absent header resource: $value" }
                 }
             }
+        }
+        if ($type -cin @('replace-run-text','replace-text-part','set-table-cell','replace-paragraph-text',
+                         'set-paragraph-content','delete-paragraph','set-run-style','set-run-format')) {
+            $context=if($target.LocalName -ceq 't'){$target.ParentNode}elseif($type -cin @('delete-paragraph','set-paragraph-content')){$addressTarget}else{$target}
+            if ($fieldIndex.Inside.Contains($context)) { throw 'Field display text requires a field-specific operation.' }
         }
         $xpath = Get-ScopedNodeXPath $target
         if (-not $writes.Add("$part|$xpath|$attribute")) { throw "Duplicate target property: $location" }
@@ -1376,8 +1449,10 @@ function Invoke-HwpxScopedEdit {
     address; run operations take paragraphs[].charShapeRuns[].address (kind run).
     Plain runs inside cells, nested tables, headers and footers are supported;
     unknown containers and protected cell/table ancestors are blocked.
-    replace-run-text requires exact expectedText. set-run-style and
-    set-paragraph-style reference existing header IDs. set-run-format/textStyle
+    replace-run-text requires exact expectedText.
+    replace-text-part targets an inspected run and its zero-based literal partIndex.
+    fill-click-here takes a fieldBegin address, name, expectedText and text.
+    set-run-style and set-paragraph-style reference existing header IDs. set-run-format/textStyle
     and set-paragraph-format/paragraphStyle clone the original resource to a new,
     unique ID without modifying other consumers. Font names are registered per
     language without embedding fonts or launching a font installer.
@@ -1568,6 +1643,7 @@ function Invoke-HwpxScopedEdit {
         foreach ($step in $steps) { $step.XPath = Get-ScopedNodeXPath $step.Target }
         $payloads = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         $removed = @($package.Order | Where-Object { $_ -match '(?i)^Preview/' })
+        Remove-ScopedPreviewReferences $package $changed
         [long]$payloadBytes = 0
         foreach ($name in $package.Order) {
             if ($removed -ccontains $name) { continue }

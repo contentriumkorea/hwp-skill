@@ -1,28 +1,25 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 Import-Module (Join-Path $PSScriptRoot 'HwpFormulaAudit.psm1') -ErrorAction Stop
 
+. (Join-Path $PSScriptRoot 'HwpClickCommand.ps1')
+
 function Read-HwpClickHeaderForAudit {
-    param([Parameter(Mandatory)][byte[]]$Bytes)
+    param([Parameter(Mandatory)][byte[]]$Bytes,[switch]$Prompt)
+    $flag=if($Prompt){1}else{0x8001}
     if($Bytes.Length -lt 19 -or [Text.Encoding]::ASCII.GetString($Bytes,0,4) -cne 'klc%' -or
-       [BitConverter]::ToUInt32($Bytes,4) -ne 0x8001 -or $Bytes[8] -ne 9){throw 'Unsupported HWP click field header.'}
+       [BitConverter]::ToUInt32($Bytes,4) -ne $flag -or $Bytes[8] -ne 9){throw 'Unsupported HWP click field header.'}
     $units=[BitConverter]::ToUInt16($Bytes,9);$tail=11+2*[int]$units
     if($units -gt 32768 -or $tail+8 -ne $Bytes.Length -or [BitConverter]::ToUInt32($Bytes,$tail+4) -ne 0){throw 'Unsupported HWP click field length or trailer.'}
     $encoding=[Text.UnicodeEncoding]::new($false,$false,$true)
     try{$command=$encoding.GetString($Bytes,11,2*$units)}catch{throw 'Invalid HWP click field text.'}
-    $match=[regex]::Match($command,'\AClickhere:set:([0-9]+):Direction:wstring:([0-9]+):',[Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    if(-not $match.Success){throw 'Unsupported HWP click field command.'}
-    $declared=[int]0;$hintLength=[int]0
-    if(-not [int]::TryParse($match.Groups[1].Value,[ref]$declared) -or -not [int]::TryParse($match.Groups[2].Value,[ref]$hintLength)){throw 'Invalid HWP click field lengths.'}
-    $restStart=$match.Groups[2].Index-'Direction:wstring:'.Length
-    if($command.Length-$restStart-1 -ne $declared -or $hintLength -gt $command.Length-$match.Length){throw 'Invalid HWP click field command length.'}
-    $hint=$command.Substring($match.Length,$hintLength);$at=$match.Length+$hintLength
-    $suffix=[regex]::Match($command.Substring($at),'\A HelpState:wstring:([0-9]+):',[Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    $helpLength=[int]0
-    if(-not $suffix.Success -or -not [int]::TryParse($suffix.Groups[1].Value,[ref]$helpLength)){throw 'Invalid HWP click field help.'}
-    $at+=$suffix.Length
-    if($helpLength -gt $command.Length-$at -or $command.Substring($at+$helpLength) -cne '  '){throw 'Invalid HWP click field help length.'}
-    $help=$command.Substring($at,$helpLength)
-    try{$null=$encoding.GetByteCount($hint);$null=$encoding.GetByteCount($help)}catch{throw 'Invalid UTF-16 in HWP click field.'}
+    if($Prompt -and $command -cmatch '\A(?=[가-힣 .]*[가-힣])([가-힣 .]{1,256})[;]\z'){
+        $literal=$Matches[1]
+        $body='Direction:wstring:{0}:{1} HelpState:wstring:0:  ' -f $literal.Length,$literal
+        $command='Clickhere:set:{0}:{1}' -f ($body.Length-1),$body
+    }
+    $parsed=Read-HwpPlainClickCommand $command
+    $hint=$parsed.Hint
+    $help=$parsed.Help
     $id=[BitConverter]::ToUInt32($Bytes,$tail);if($id -eq 0){throw 'Missing HWP click field ID.'}
     [pscustomobject]@{Id=$id;Command=$command;Hint=$hint;Help=$help;Name=$null;NameSeen=$false}
 }

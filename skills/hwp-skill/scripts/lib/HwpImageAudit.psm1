@@ -72,6 +72,15 @@ function Assert-HwpImageGeometryForAudit {
         [Parameter(Mandatory)][byte[]]$Picture,
         [Parameter(Mandatory)][Xml.XmlElement]$Target
     )
+    # The short picture variant has no counted description or final alpha byte.
+    # Validate the complete corresponding tuple before supplying those defaults.
+    $legacyPicture=$Header.Length -eq 44 -and $Component.Length -eq 196 -and $Picture.Length -eq 90 -and
+        [BitConverter]::ToUInt32($Component,36) -eq 0x00080000 -and
+        [BitConverter]::ToString($Picture,0,12) -ceq 'FF-FF-FF-FF-1B-01-00-00-40-00-00-00'
+    if($legacyPicture){
+        $Header=[byte[]]($Header+@(0,0))
+        $Picture=[byte[]]($Picture+@(0))
+    }
     if($Header.Length -lt 46 -or [Text.Encoding]::ASCII.GetString($Header,0,4) -cne ' osg' -or
        $Component.Length -ne 196 -or [Text.Encoding]::ASCII.GetString($Component,0,8) -cne 'cip$cip$' -or $Picture.Length -ne 91){
         throw [IO.InvalidDataException]::new('Unsupported HWP picture record layout.')
@@ -81,10 +90,10 @@ function Assert-HwpImageGeometryForAudit {
     if(($Header.Length -ne $end -and -not ($Header.Length -eq $end+2 -and $Header[$end] -eq 0 -and $Header[$end+1] -eq 0)) -or [BitConverter]::ToInt32($Header,24) -lt 0 -or [BitConverter]::ToInt32($Header,40) -ne 0){throw [IO.InvalidDataException]::new('Unsupported HWP picture common attributes.')}
     $encoding=[Text.UnicodeEncoding]::new($false,$false,$true)
     try{$description=$encoding.GetString($Header,46,2*$units).Replace("`r`n","`n").Replace("`r","`n")}catch{throw [IO.InvalidDataException]::new('Invalid HWP picture description.')}
-    if([BitConverter]::ToUInt32($Component,36) -ne 0x24080000 -or [BitConverter]::ToUInt32($Component,16) -ne 65536 -or
+    if((-not $legacyPicture -and [BitConverter]::ToUInt32($Component,36) -ne 0x24080000) -or [BitConverter]::ToUInt32($Component,16) -ne 65536 -or
        [BitConverter]::ToInt16($Component,40) -ne 0 -or [BitConverter]::ToUInt16($Component,50) -ne 1){throw [IO.InvalidDataException]::new('Unsupported HWP picture transform variant.')}
     $border=[BitConverter]::ToString($Picture,0,12)
-    if($border -cnotin @('00-00-00-00-00-00-00-00-00-00-00-00','00-00-00-00-21-00-00-00-40-00-00-D1') -or
+    if((-not $legacyPicture -and $border -cnotin @('00-00-00-00-00-00-00-00-00-00-00-00','00-00-00-00-21-00-00-00-40-00-00-D1')) -or
        $Picture[68] -ne 0 -or $Picture[69] -ne 0 -or $Picture[70] -ne 0 -or $Picture[73] -ne 0 -or
        [BitConverter]::ToUInt32($Picture,78) -ne 0 -or $Picture[90] -ne 0){throw [IO.InvalidDataException]::new('Unsupported HWP picture border or effects.')}
     $id=[BitConverter]::ToUInt32($Header,36);$sourceDataId=[BitConverter]::ToUInt16($Picture,71)
@@ -108,16 +117,17 @@ function Assert-HwpImageGeometryForAudit {
        (($prop -shr 26)-band 7) -ne 1 -or (($prop -shr 29)-band 7) -ne 0){throw [IO.InvalidDataException]::new('Unsupported HWP picture placement flags.')}
     $pos=Get-HwpImageAuditChild $Target 'pos';$treat=($prop -band 1) -ne 0
     if($treat){
-        if($prop -ne 0x042A0311 -or [BitConverter]::ToInt32($Header,8) -ne 0 -or [BitConverter]::ToInt32($Header,12) -ne 0){throw [IO.InvalidDataException]::new('Unsupported inline HWP picture placement.')}
-        $wrap='TOP_AND_BOTTOM';$flow='BOTH_SIDES';$vert='PARA';$horz='PARA';$flowText=0;$overlap=0;$y=0;$x=0
+        if($prop -notin @(0x042A0311,0x042A2311,0x042A2211,0x042A6311,0x040A2311,0x040A6311) -or [BitConverter]::ToInt32($Header,8) -ne 0 -or [BitConverter]::ToInt32($Header,12) -ne 0){throw [IO.InvalidDataException]::new('Unsupported inline HWP picture placement.')}
+        $wrap='TOP_AND_BOTTOM';$flow='BOTH_SIDES';$vert='PARA';$horz=if($prop -band 0x100){'PARA'}else{'COLUMN'}
+        $flowText=($prop -shr 13) -band 1;$overlap=($prop -shr 14) -band 1;$y=0;$x=0
     }else{
         $vr=(($prop -shr 3)-band 3);$hr=(($prop -shr 8)-band 3);$wr=(($prop -shr 21)-band 7)
-        if($vr -gt 2 -or $wr -gt 5){throw [IO.InvalidDataException]::new('Unknown HWP picture placement.')}
+        if($vr -gt 2 -or $wr -gt 3){throw [IO.InvalidDataException]::new('Unknown HWP picture placement.')}
         $vert=@('PAPER','PAGE','PARA')[$vr];$horz=@('PAPER','PAGE','COLUMN','PARA')[$hr]
-        $wrap=@('SQUARE','TIGHT','THROUGH','TOP_AND_BOTTOM','BEHIND_TEXT','IN_FRONT_OF_TEXT')[$wr]
-        $flow=if($wr -le 2){@('BOTH_SIDES','LEFT_ONLY','RIGHT_ONLY','LARGEST_ONLY')[(($prop -shr 24)-band 3)]}else{'BOTH_SIDES'}
+        $wrap=@('SQUARE','TOP_AND_BOTTOM','BEHIND_TEXT','IN_FRONT_OF_TEXT')[$wr]
+        $flow=if($wr -eq 0){@('BOTH_SIDES','LEFT_ONLY','RIGHT_ONLY','LARGEST_ONLY')[(($prop -shr 24)-band 3)]}else{'BOTH_SIDES'}
         $flowText=if($vr -eq 2 -and (($prop -shr 13)-band 1) -ne 0){1}else{0}
-        $overlap=if($flowText -eq 0 -and (($prop -shr 14)-band 1) -ne 0){1}else{0}
+        $overlap=($prop -shr 14) -band 1
         $y=[BitConverter]::ToInt32($Header,8);$x=[BitConverter]::ToInt32($Header,12)
     }
     if($Target.GetAttribute('textWrap') -cne $wrap -or $Target.GetAttribute('textFlow') -cne $flow -or
@@ -271,7 +281,8 @@ function Assert-HwpImageSectionAnchorsForAudit {
 
 function Assert-HwpImageConversionForAudit {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$SourcePath,[Parameter(Mandatory)]$Source,[Parameter(Mandatory)][string]$CandidatePath)
+    param([Parameter(Mandatory)][string]$SourcePath,[Parameter(Mandatory)]$Source,[Parameter(Mandatory)][string]$CandidatePath,
+        $FillResources,[switch]$IncludeFills,[switch]$OnlyFills)
     Import-Module (Join-Path $PSScriptRoot 'HwpPortable.psm1') -ErrorAction Stop
     Import-Module (Join-Path $PSScriptRoot 'HwpDocumentModel.psm1') -ErrorAction Stop
     Add-Type -AssemblyName System.IO.Compression
@@ -294,11 +305,40 @@ function Assert-HwpImageConversionForAudit {
                     try{
                         $settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit;$settings.XmlResolver=$null;$settings.MaxCharactersInDocument=128MB
                         $reader=[Xml.XmlReader]::Create($stream,$settings)
-                        try{$target=[Xml.XmlDocument]::new();$target.XmlResolver=$null;$target.Load($reader)}finally{$reader.Dispose()}
+                        try{$target=[Xml.XmlDocument]::new();$target.PreserveWhitespace=$true;$target.XmlResolver=$null;$target.Load($reader)}finally{$reader.Dispose()}
                     }finally{$stream.Dispose()}
                     $bytes=$compound.ReadStream('BodyText',$section.name,134217728)
                     if($Source.Compressed){$bytes=[Contentrium.HwpSkill.CompoundFileReader]::ExpandDeflate($bytes,536870912)}
                     $count+=Assert-HwpImageSectionAnchorsForAudit @(Get-HwpPortableRecords $bytes) $target $seen -VerifyGeometry -AssetReferences $refs
+                }
+                if($OnlyFills -and $count -gt 0){throw 'Unexpected picture in a fill-only audit.'}
+                if(-not $OnlyFills -and $count -eq 0){throw 'No independently verified HWP picture references.'}
+                if($IncludeFills){
+                    $sources=@($Source.Resources.borderFills|Where-Object {$null -ne $_.fill.image})
+                    $targets=@($FillResources.borderFills|Where-Object {$null -ne $_.fill.image})
+                    if($sources.Count -eq 0 -or $sources.Count -gt 4096 -or $sources.Count -ne $targets.Count){throw 'Image fill counts differ.'}
+                    $targetMap=@{}
+                    foreach($targetFill in $targets){
+                        if($targetMap.ContainsKey([int]$targetFill.id)){throw 'Ambiguous image fill resource.'}
+                        $targetMap[[int]$targetFill.id]=$targetFill
+                    }
+                    foreach($sourceFill in $sources){
+                        $targetFill=$targetMap[[int]$sourceFill.id]
+                        if($null -eq $targetFill){throw 'Missing image fill resource.'}
+                        $targetMap.Remove([int]$sourceFill.id)
+                        $native=$sourceFill.fill.image
+                        $actual=$targetFill.fill.image
+                        $modes=@{0='TILE';5='TOTAL';6='CENTER';15='ZOOM'}
+                        if(-not $modes.ContainsKey([int]$native.modeCode) -or $actual.mode -cne $modes[[int]$native.modeCode] -or
+                           $native.effectCode -ne 0 -or $native.brightness -ne 0 -or $native.contrast -ne 0 -or
+                           $sourceFill.fill.typeRaw -ne 2 -or $sourceFill.fill.alpha -ne 0 -or $sourceFill.fill.extraBytes -ne 0 -or
+                           $targetFill.fill.brushCount -ne 1){throw 'Image fill rendering options differ.'}
+                        $a=$actual.source.attributes
+                        if($a.bright -cne '0' -or $a.contrast -cne '0' -or $a.effect -cne 'REAL_PIC' -or $a.alpha -cne '0' -or
+                            $a.binaryItemIDRef -cne ('BIN{0:X4}' -f [int]$native.binDataId)){throw 'Image fill reference or effects differ.'}
+                        $refs.Add([pscustomobject]@{SourceAssetId=$native.binDataId;TargetAssetId=$a.binaryItemIDRef})
+                        $count++
+                    }
                 }
                 if($count -eq 0 -or $refs.Count -ne $count){throw [IO.InvalidDataException]::new('No independently verified HWP picture references.')}
                 $null=Assert-HwpImageAssetsForAudit @($refs) @($Source.BinaryAssets) $CandidatePath
